@@ -3,17 +3,26 @@
 These are [`Driver`](crate::driver::Driver) implementations for Linux and other
 unix-like hosts, for running the stack on a PC:
 
-  * [TunTapDriver], a virtual TUN/TAP interface;
-  * [RawSocketDriver], a packet socket bound to an existing interface (Ethernet
-    or IEEE 802.15.4).
+  * `TunTapDriver`, a virtual TUN/TAP interface.
+  * `RawSocketDriver`, a Linux or Android packet socket bound to an existing
+    Ethernet or IEEE 802.15.4 interface.
 
 Both need the `std` feature.
 */
 
 #![allow(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ifreq;
+
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ip"))]
 mod tuntap;
+
+#[cfg(all(
+    feature = "tcp-segmentation-offload",
+    any(feature = "medium-ethernet", feature = "medium-ip")
+))]
+mod vnet;
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ip"))]
 pub use self::tuntap::TunTapDriver;

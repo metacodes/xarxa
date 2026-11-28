@@ -46,9 +46,7 @@ where
 {
     /// `used[i]` is set while slot `i` is owned by a `DriverBuf`.
     used: [AtomicBool; COUNT],
-    /// Perf optimization:
-    /// - On free, store index in `next`.
-    /// - start scanning at `next` insfead of 0.
+    /// Start the next scan at the most recently claimed or freed slot.
     next: AtomicUsize,
     slots: [UnsafeCell<Slot<SIZE, ALIGN>>; COUNT],
 }
@@ -180,6 +178,8 @@ where
     #[inline(never)] // helps code size: it has many callers
     fn alloc(&'static self) -> Option<DriverBuf> {
         let index = self.claim()?;
+        // Consecutive allocations can skip the occupied prefix of a burst.
+        self.next.store(index, Ordering::Relaxed);
         let slot = self.slots[index].get();
         // SAFETY: the slot is ours (its flag is set), and nothing else points into
         // it. Its storage is initialized, since the pool starts out zeroed.

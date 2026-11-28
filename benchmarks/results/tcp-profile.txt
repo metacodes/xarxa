@@ -1,0 +1,72 @@
+xarxa-tcp-rx-ipv4
+SHA-256 88050850262a4935f6453a53e0ff95ee8bc4fceed4e550e4ed755e5e2c7e78ce
+
+Functions sorted by metric: Exclusive Total CPU Time
+
+Excl. Total   Incl. Total    Name
+CPU           CPU
+ sec.      %   sec.      %
+0.199 100.00  0.199 100.00   <Total>
+0.092  46.23  0.092  46.23   read
+0.061  30.65  0.061  30.65   write
+0.017   8.54  0.017   8.54   xarxa::wire::ip::checksum::data
+0.010   5.03  0.010   5.03   <xarxa::stack::Stack>::process_tcp
+0.005   2.51  0.005   2.51   <static>@0x9cb58 (<libc.so.6>)
+0.003   1.51  0.004   2.01   <xarxa::stack::Stack>::process_ipv4
+0.002   1.01  0.157  78.89   <xarxa::stack::Stack>::poll
+0.001   0.50  0.001   0.50   <xarxa::buffers::PoolRef>::new::has_free::<xarxa::pool::static_pool::StaticPool<1514, 64, 4>>
+0.001   0.50  0.001   0.50   <xarxa::iface::IfaceState>::has_ip_addr
+0.001   0.50  0.062  31.16   <xarxa::stack::StackInner>::transmit_ethernet
+0.001   0.50  0.063  31.66   <xarxa::tcp::transmit as core::ops::function::FnMut<(&mut xarxa::stack::TxContext, core::option::Option<xarxa::stack::EgressRoute>, xarxa::wire::ip::Address, xarxa::wire::ip::Address, u8, xarxa::tcp::repr::TcpRepr)>>::call_mut
+0.001   0.50  0.093  46.73   <xarxa_host_bench::eth::Ethernet<24, 24> as xarxa_driver::Driver>::receive
+0.001   0.50  0.001   0.50   __errno_location
+0.001   0.50  0.001   0.50   __kernel_clock_gettime
+0.001   0.50  0.001   0.50   clock_gettime
+0.001   0.50  0.157  78.89   xarxa_host_bench::bench::imp::bench
+0.      0.    0.004   2.01   <Unknown>
+0.      0.    0.156  78.39   <static>@0x276c4 (<libc.so.6>)
+0.      0.    0.001   0.50   <std::sys::pal::unix::time::Timespec>::now
+0.      0.    0.062  31.16   <xarxa::stack::StackInner>::transmit_ip
+0.      0.    0.062  31.16   <xarxa::stack::TxContext>::transmit_ip
+0.      0.    0.062  31.16   <xarxa::tcp::TcpSocketState>::send_segment::<xarxa::stack::Blocked, <xarxa::tcp::TcpSocketState>::dispatch_inner<xarxa::stack::Blocked, xarxa::tcp::transmit>::{closure#1}>
+0.      0.    0.061  30.65   <xarxa_host_bench::eth::Ethernet<24, 24> as xarxa_driver::Driver>::transmit
+0.      0.    0.156  78.39   <xarxa_host_bench::eth::Ethernet<24, 24>>::new
+0.      0.    0.156  78.39   __libc_start_main
+0.      0.    0.156  78.39   main
+0.      0.    0.156  78.39   std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+0.      0.    0.156  78.39   xarxa_host_bench::bench::imp::run
+
+
+xarxa-tcp-tx-ipv4
+SHA-256 45b7b9a04efdaa1e7eac14face52cc167427bcef193547de8c5bce3a343a6dc8
+
+Functions sorted by metric: Exclusive Total CPU Time
+
+Excl. Total   Incl. Total    Name
+CPU           CPU
+ sec.      %   sec.      %
+0.199 100.00  0.199 100.00   <Total>
+0.116  58.29  0.116  58.29   writev
+0.035  17.59  0.035  17.59   read
+0.020  10.05  0.020  10.05   <static>@0x9cb58 (<libc.so.6>)
+0.015   7.54  0.015   7.54   xarxa::wire::ip::checksum::data
+0.003   1.51  0.156  78.39   xarxa_host_bench::bench::imp::bench
+0.002   1.01  0.118  59.30   <xarxa::tcp::transmit as core::ops::function::FnMut<(&mut xarxa::stack::TxContext, core::option::Option<xarxa::stack::EgressRoute>, xarxa::wire::ip::Address, xarxa::wire::ip::Address, u8, xarxa::tcp::repr::TcpRepr)>>::call_mut
+0.001   0.50  0.001   0.50   <std::sys::pal::unix::time::Timespec>::sub_timespec
+0.001   0.50  0.001   0.50   <xarxa::buffers::PoolRef>::new::has_free::<xarxa::pool::static_pool::StaticPool<1514, 64, 4>>
+0.001   0.50  0.152  76.38   <xarxa::stack::Stack>::poll
+0.001   0.50  0.117  58.79   <xarxa::tcp::TcpSocketState>::send_segment::<xarxa::stack::Blocked, <xarxa::tcp::TcpSocketState>::dispatch_inner<xarxa::stack::Blocked, xarxa::tcp::transmit>::{closure#1}>
+0.001   0.50  0.001   0.50   <xarxa_host_bench::eth::Ethernet<24, 24> as xarxa_driver::Driver>::can_transmit
+0.001   0.50  0.117  58.79   <xarxa_host_bench::eth::Ethernet<24, 24> as xarxa_driver::Driver>::transmit_vectored
+0.001   0.50  0.001   0.50   __errno_location
+0.001   0.50  0.001   0.50   __kernel_clock_gettime
+0.      0.    0.001   0.50   <Unknown>
+0.      0.    0.152  76.38   <static>@0x276c4 (<libc.so.6>)
+0.      0.    0.002   1.01   <std::sys::pal::unix::time::Timespec>::now
+0.      0.    0.035  17.59   <xarxa_host_bench::eth::Ethernet<24, 24> as xarxa_driver::Driver>::receive
+0.      0.    0.152  76.38   <xarxa_host_bench::eth::Ethernet<24, 24>>::new
+0.      0.    0.152  76.38   __libc_start_main
+0.      0.    0.152  76.38   main
+0.      0.    0.152  76.38   std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+0.      0.    0.152  76.38   xarxa_host_bench::bench::imp::run
+

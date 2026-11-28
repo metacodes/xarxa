@@ -103,7 +103,9 @@ open_enum! {
         /// Unrecognized Next Header type encountered.
         UnrecognizedNxtHdr = 1,
         /// Unrecognized IPv6 option encountered.
-        UnrecognizedOption = 2
+        UnrecognizedOption = 2,
+        /// First fragment does not include the complete header chain.
+        IncompleteHeaderChain = 3
     }
 }
 

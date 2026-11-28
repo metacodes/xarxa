@@ -133,6 +133,31 @@ impl Route {
     }
 }
 
+/// The wire lifetime is in seconds and can exceed the millisecond clock's wrap
+/// period. Keep the remaining seconds and advance the epoch at each poll.
+#[cfg(feature = "rdnss")]
+#[derive(Debug)]
+struct DnsServer {
+    address: Ipv6Addr,
+    remaining: u32,
+    since: Instant,
+}
+
+#[cfg(feature = "rdnss")]
+impl DnsServer {
+    fn expire(&mut self, clock: &mut Clock) {
+        if self.remaining == u32::MAX {
+            return;
+        }
+        let elapsed = (clock.now() - self.since).as_secs();
+        self.remaining = self.remaining.saturating_sub(elapsed);
+        self.since += Duration::from_secs(elapsed);
+        if self.remaining != 0 {
+            clock.expired(self.since + Duration::from_secs(self.remaining));
+        }
+    }
+}
+
 /// SLAAC runtime state
 ///
 /// Tracks router solicitations and collects information from all received
@@ -141,6 +166,8 @@ impl Route {
 /// State must be synchronized with the IP addresses and routes in the interface.
 #[derive(Debug)]
 pub(crate) struct Slaac {
+    #[cfg(feature = "rdnss")]
+    servers: heapless::Vec<DnsServer, { crate::config::DNS_MAX_SERVER_COUNT }>,
     /// Set of prefixes received.
     prefix: Vec<(Ipv6Cidr, PrefixInfo), SLAAC_PREFIX_COUNT>,
     /// Set of routes received.
@@ -158,8 +185,16 @@ pub(crate) struct Slaac {
 }
 
 impl Slaac {
+    #[cfg(feature = "rdnss")]
+    pub(crate) fn clear_rdnss(&mut self) {
+        self.sync_required |= !self.servers.is_empty();
+        self.servers.clear();
+    }
+
     pub(crate) fn new(config: SlaacConfig) -> Self {
         Self {
+            #[cfg(feature = "rdnss")]
+            servers: heapless::Vec::new(),
             prefix: Vec::new(),
             routes: Vec::new(),
             phase: Phase::Start,
@@ -172,6 +207,47 @@ impl Slaac {
 
     pub(crate) fn state(&self) -> &SlaacState {
         &self.state
+    }
+
+    #[cfg(feature = "rdnss")]
+    pub(crate) fn dns_servers(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
+        self.servers.iter().map(|server| server.address)
+    }
+
+    #[cfg(feature = "rdnss")]
+    fn update_server(&mut self, address: Ipv6Addr, lifetime: u32, now: Instant) {
+        if !address.x_is_unicast() {
+            return;
+        }
+        let entry = DnsServer {
+            address,
+            remaining: lifetime,
+            since: now,
+        };
+        if let Some(i) = self.servers.iter().position(|s| s.address == address) {
+            if lifetime == 0 {
+                self.servers.remove(i);
+                self.sync_required = true;
+            } else {
+                self.servers[i] = entry;
+            }
+        } else if lifetime != 0 {
+            if self.servers.is_full() {
+                // RFC 8106 section 6.2: replace the soonest-expiring server.
+                let Some((i, _)) = self.servers.iter().enumerate().min_by_key(|(_, s)| {
+                    if s.remaining == u32::MAX {
+                        u32::MAX
+                    } else {
+                        s.remaining.saturating_sub((now - s.since).as_secs())
+                    }
+                }) else {
+                    return;
+                };
+                self.servers.remove(i);
+            }
+            let _ = self.servers.push(entry);
+            self.sync_required = true;
+        }
     }
 
     /// Get whether router advertisement information is updated.
@@ -326,6 +402,8 @@ impl Slaac {
 
     /// Solicit again, keeping the prefixes and routes already learned. RFC 4861 §6.3.7.
     pub(crate) fn restart(&mut self) {
+        #[cfg(feature = "rdnss")]
+        self.clear_rdnss();
         self.phase = Phase::Start;
         self.num_solicitations = MAX_RTR_SOLICITATIONS;
     }
@@ -406,6 +484,15 @@ impl IfaceState<'_> {
         });
         slaac.process_advertisement(&src_addr, flags, router_lifetime, prefixes, now);
 
+        #[cfg(feature = "rdnss")]
+        for opt in NdiscOptions::new_unchecked(options) {
+            if let Some((lifetime, servers)) = opt.rdnss() {
+                for server in servers {
+                    slaac.update_server(server, lifetime, now);
+                }
+            }
+        }
+
         if let Some(lladdr) = lladdr
             && lladdr.is_unicast()
         {
@@ -461,6 +548,12 @@ impl IfaceState<'_> {
                         cidr: IpCidr::V6(address),
                         origin: AddrOrigin::Slaac,
                         preferred,
+                        #[cfg(feature = "ipv6-dad")]
+                        state: if self.dad.enabled {
+                            super::AddressState::Tentative
+                        } else {
+                            super::AddressState::Assigned
+                        },
                     };
                     if self.ip_addrs.push(new_addr).is_err() {
                         warn!("slaac: address table full (iface-addr-count), address not assigned");
@@ -512,6 +605,15 @@ impl IfaceState<'_> {
     /// taught to the interface's addresses and routes.
     pub(crate) fn slaac_poll(&mut self, inner: &mut StackInner, clock: &mut Clock) {
         let now = clock.now();
+        #[cfg(feature = "rdnss")]
+        if let Some(slaac) = &mut self.slaac {
+            let count = slaac.servers.len();
+            for server in &mut slaac.servers {
+                server.expire(clock);
+            }
+            slaac.servers.retain(|server| server.remaining != 0);
+            slaac.sync_required |= count != slaac.servers.len();
+        }
         self.ndisc_rs_egress(inner, clock);
         if self.slaac.as_ref().is_some_and(|s| s.sync_required(clock)) {
             self.sync_slaac_state(inner, now);
@@ -623,6 +725,19 @@ mod test {
         };
     }
     use mock::*;
+
+    #[cfg(feature = "rdnss")]
+    #[test]
+    fn rdnss_respects_server_capacity() {
+        let mut slaac = Slaac::new(SlaacConfig::default());
+        slaac.update_server(SOURCE, 10, Instant::ZERO);
+        assert_eq!(
+            slaac.dns_servers().count(),
+            usize::from(crate::config::DNS_MAX_SERVER_COUNT != 0)
+        );
+        slaac.update_server(SOURCE, 0, Instant::ZERO);
+        assert_eq!(slaac.dns_servers().count(), 0);
+    }
 
     /// [`Slaac::sync_required`] in a poll at `now`, and the deadline it counts.
     fn sync_required(slaac: &Slaac, now: Instant) -> (bool, Instant) {

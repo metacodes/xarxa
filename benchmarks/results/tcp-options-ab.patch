@@ -1,0 +1,47 @@
+--- a/src/tcp/repr.rs
++++ b/src/tcp/repr.rs
+@@ -221,7 +221,7 @@
+         dst_addr: &IpAddr,
+         checksum_caps: &ChecksumCapabilities,
+     ) {
+-        self.emit_header(packet);
++        self.emit_header(packet, self.header_len());
+         let payload = packet.payload_mut();
+         payload[..self.payload.len()].copy_from_slice(self.payload);
+         payload[self.payload.len()..].copy_from_slice(self.payload2);
+@@ -232,13 +232,13 @@
+         }
+     }
+ 
+-    pub(crate) fn emit_header(&self, packet: &mut TcpPacket<'_>) {
++    pub(crate) fn emit_header(&self, packet: &mut TcpPacket<'_>, header_len: usize) {
+         packet.set_src_port(self.src_port);
+         packet.set_dst_port(self.dst_port);
+         packet.set_seq_number(self.seq_number);
+         packet.set_ack_number(self.ack_number.unwrap_or(TcpSeqNumber(0)));
+         packet.set_window_len(self.window_len);
+-        packet.set_header_len(self.header_len() as u8);
++        packet.set_header_len(header_len as u8);
+         packet.clear_flags();
+         match self.control {
+             TcpControl::None => (),
+@@ -248,7 +248,7 @@
+             TcpControl::Rst => packet.set_rst(true),
+         }
+         packet.set_ack(self.ack_number.is_some());
+-        {
++        if header_len != TCP_HEADER_LEN {
+             // The options are written straight into the header, padded to its
+             // length with end-of-list options.
+             let mut options = packet.options_mut();
+--- a/src/stack/vectored.rs
++++ b/src/stack/vectored.rs
+@@ -155,7 +155,7 @@
+             #[cfg(feature = "tcp")]
+             Transport::Tcp(repr) => {
+                 let mut tcp = TcpPacket::new_unchecked(header);
+-                repr.emit_header(&mut tcp);
++                repr.emit_header(&mut tcp, header_len);
+                 if !iface.caps.checksum.tcp.tx {
+                     tcp.set_checksum(checksum(tcp.as_ref()));
+                 }

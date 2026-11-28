@@ -46,18 +46,25 @@
 //! rmmod mac802154_hwsim
 //! ```
 
-use std::os::unix::io::AsRawFd;
-
-use static_cell::ConstStaticCell;
-use xarxa::driver_impls::{RawSocketDriver, wait};
-use xarxa::time::Instant;
-use xarxa::wire::{HardwareAddress, Ieee802154Address, Ieee802154Pan, ListenSocketAddr};
-use xarxa::{Stack, StaticPool};
-
-const UDP_PORT: u16 = 6969;
-const TCP_PORT: u16 = 50000;
-
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn main() {
+    eprintln!("This example requires Linux IEEE 802.15.4 support.");
+    std::process::exit(1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn main() {
+    use std::os::unix::io::AsRawFd;
+
+    use static_cell::ConstStaticCell;
+    use xarxa::driver_impls::{RawSocketDriver, wait};
+    use xarxa::time::Instant;
+    use xarxa::wire::{HardwareAddress, Ieee802154Address, Ieee802154Pan, ListenSocketAddr};
+    use xarxa::{Stack, StaticPool};
+
+    const UDP_PORT: u16 = 6969;
+    const TCP_PORT: u16 = 50000;
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("trace")).init();
 
     let name = std::env::args().nth(1).unwrap_or_else(|| "wpan1".to_string());
@@ -150,6 +157,7 @@ fn main() {
 
 /// Quick-and-dirty entropy for the example's PRNG seed. Real firmware should
 /// use a hardware RNG or another unpredictable source.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn random_seed() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

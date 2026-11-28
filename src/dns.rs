@@ -154,6 +154,10 @@ define_handle! {
 #[derive(Debug)]
 pub struct DnsClient {
     socket: UdpHandle,
+    #[cfg(feature = "rdnss")]
+    scope: Option<(crate::iface::IfaceHandle, u64)>,
+    #[cfg(feature = "rdnss")]
+    use_rdnss: bool,
     servers: Vec<IpAddr, DNS_MAX_SERVER_COUNT>,
     queries: Slab<DnsQuery, DNS_MAX_QUERY_COUNT>,
 }
@@ -165,18 +169,50 @@ impl DnsClient {
     /// Truncates the server list if `servers.len() > DNS_MAX_SERVER_COUNT`.
     ///
     /// # Errors
-    /// - `Full`: if the stack has no room for another UDP socket.
+    /// - `Full`: if no UDP socket or ephemeral port is available.
     pub fn new(stack: &mut Stack, servers: &[IpAddr]) -> Result<DnsClient, Full> {
-        let truncated_servers = &servers[..min(servers.len(), DNS_MAX_SERVER_COUNT)];
+        Self::new_inner(
+            stack,
+            servers,
+            #[cfg(feature = "rdnss")]
+            None,
+        )
+    }
 
+    /// Resolve through the servers advertised on one interface, including
+    /// link-local addresses. Refresh the list on each poll.
+    ///
+    /// # Errors
+    /// - `Full`: if no UDP socket or ephemeral port is available.
+    #[cfg(feature = "rdnss")]
+    pub fn new_rdnss(stack: &mut Stack, iface: crate::iface::IfaceHandle) -> Result<Self, Full> {
+        let instance = stack.ifaces.get(iface.index()).instance;
+        Self::new_inner(stack, &[], Some((iface, instance)))
+    }
+
+    fn new_inner(
+        stack: &mut Stack,
+        servers: &[IpAddr],
+        #[cfg(feature = "rdnss")] scope: Option<(crate::iface::IfaceHandle, u64)>,
+    ) -> Result<Self, Full> {
         let socket = stack.add_udp_socket()?;
-        // A fresh socket on an ephemeral port: can only fail if the whole
-        // ephemeral range is taken.
-        unwrap!(stack.udp_socket(socket).bind(0, ListenSocketAddr::UNSPECIFIED));
-
-        Ok(DnsClient {
+        let mut udp = stack.udp_socket(socket);
+        #[cfg(feature = "rdnss")]
+        if let Some((iface, _)) = scope {
+            unwrap!(udp.bind_to_iface(Some(iface)));
+        }
+        if udp.bind(0, ListenSocketAddr::UNSPECIFIED).is_err() {
+            stack.remove_udp_socket(socket);
+            return Err(Full);
+        }
+        let servers = &servers[..min(servers.len(), DNS_MAX_SERVER_COUNT)];
+        Ok(Self {
             socket,
-            servers: Vec::from_slice(truncated_servers).unwrap(),
+            #[cfg(feature = "rdnss")]
+            scope,
+            #[cfg(feature = "rdnss")]
+            use_rdnss: scope.is_some(),
+            servers: Vec::from_slice(servers).unwrap(),
             queries: Slab::new(),
         })
     }
@@ -199,6 +235,10 @@ impl DnsClient {
     ///
     /// Truncates the server list if `servers.len() > DNS_MAX_SERVER_COUNT`.
     pub fn update_servers(&mut self, servers: &[IpAddr]) {
+        #[cfg(feature = "rdnss")]
+        {
+            self.use_rdnss = false;
+        }
         if servers.len() > DNS_MAX_SERVER_COUNT {
             trace!("Max DNS Servers exceeded. Increase DNS_MAX_SERVER_COUNT");
             self.servers = Vec::from_slice(&servers[..DNS_MAX_SERVER_COUNT]).unwrap();
@@ -357,6 +397,32 @@ impl DnsClient {
     /// deadline arrives.
     #[must_use]
     pub fn poll(&mut self, stack: &mut Stack, now: Instant) -> Instant {
+        #[cfg(feature = "rdnss")]
+        if let Some((handle, instance)) = self.scope {
+            // Interface handles are slab slots. An unrelated link may reuse
+            // the same slot after removal, even between two DNS polls.
+            let Some((_, iface)) = stack
+                .ifaces
+                .iter()
+                .find(|(_, i)| i.handle == handle && i.instance == instance)
+            else {
+                stack.udp_socket(self.socket).close();
+                for (_, query) in self.queries.iter_mut() {
+                    if matches!(query.state, State::Pending(_)) {
+                        query.set_state(State::Failure);
+                    }
+                }
+                return Clock::new(now).next();
+            };
+            if self.use_rdnss {
+                self.servers.clear();
+                if iface.link_up()
+                    && let Some(slaac) = &iface.slaac
+                {
+                    self.servers.extend(slaac.dns_servers().map(IpAddr::V6));
+                }
+            }
+        }
         self.process(stack);
         self.dispatch(stack, now)
     }

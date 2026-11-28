@@ -109,6 +109,7 @@ pub(crate) const MIN_BUF_CAPACITY: usize = 128;
 const fn check_buf_capacity(capacity: usize) {
     // Room for the largest headers the stack writes in front of a payload.
     core::assert!(capacity >= MIN_BUF_CAPACITY, "Pool buffers must be at least 128 bytes");
+    core::assert!(capacity <= u16::MAX as usize, "Pool buffers must fit in 65535 bytes");
     // DHCP messages can be up to 576 bytes long, the IPv4 minimum MTU (RFC 2131 §2),
     // and DHCP runs on Ethernet.
     #[cfg(any(feature = "dhcpv4", feature = "dhcpv4-server"))]

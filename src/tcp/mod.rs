@@ -19,7 +19,7 @@ use crate::error::InvalidHopLimit;
 use crate::iface::IfaceHandle;
 use crate::rand::Rand;
 use crate::stack::{Blocked, EgressRoute, IfaceBinding, Stack, TxContext, alloc_ephemeral_port};
-use crate::storage::Slab;
+use crate::storage::SocketSlab as Slab;
 use crate::time::{Clock, Duration, Instant};
 #[cfg(feature = "async")]
 use crate::waker::WakerRegistration;
@@ -36,6 +36,8 @@ mod congestion;
 mod listener;
 mod repr;
 mod ring_buffer;
+#[cfg(feature = "tcp-sack")]
+mod sack;
 
 use self::congestion::Controller as _;
 #[cfg(feature = "tcp-listener")]
@@ -597,6 +599,8 @@ pub(crate) struct TcpSocketState<'d> {
     /// Whether the remote sent SACK-permitted (RFC 2018), so we send it SACK blocks.
     #[cfg(feature = "tcp-sack")]
     send_sack: bool,
+    #[cfg(feature = "tcp-sack")]
+    scoreboard: sack::Scoreboard,
     /// SendMSS (RFC 9293 3.7.1): the maximum number of data octets that the remote
     /// side may receive.
     send_mss: usize,
@@ -670,6 +674,25 @@ const DEFAULT_MSS: usize = 536;
 /// stalling the connection in an endless stream of empty segments.
 const MIN_REMOTE_MSS: usize = 48;
 
+#[cfg(feature = "socket-hashmap")]
+impl crate::storage::socket_index::Indexed for TcpSocketState<'_> {
+    type Key = (crate::storage::socket_index::FlowScope, SocketAddr, SocketAddr);
+    #[cfg(all(feature = "iface-bind", feature = "icmp-errors"))]
+    fn unscoped(key: Self::Key) -> Option<Self::Key> {
+        use crate::storage::socket_index::FlowScope;
+        matches!(key.0, FlowScope::Bound(Some(_))).then_some((FlowScope::All, key.1, key.2))
+    }
+    fn key(&self) -> Option<Self::Key> {
+        self.tuple.map(|t| {
+            (
+                crate::storage::socket_index::FlowScope::Bound(self.binding.iface()),
+                t.local,
+                t.remote,
+            )
+        })
+    }
+}
+
 impl<'d> TcpSocketState<'d> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
@@ -717,6 +740,8 @@ impl<'d> TcpSocketState<'d> {
             send_window_shift: None,
             #[cfg(feature = "tcp-sack")]
             send_sack: false,
+            #[cfg(feature = "tcp-sack")]
+            scoreboard: Default::default(),
             send_mss: DEFAULT_MSS,
             ip_mtu: DEFAULT_IP_MTU,
             remote_last_ts: None,
@@ -869,6 +894,7 @@ impl<'d> TcpSocketState<'d> {
         #[cfg(feature = "tcp-sack")]
         {
             self.send_sack = false;
+            self.scoreboard = Default::default();
         }
         self.recv_window_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.send_mss = DEFAULT_MSS;
@@ -1249,6 +1275,8 @@ impl<'d> TcpSocketState<'d> {
             timestamp: None,
             payload: &[],
             payload2: &[],
+            #[cfg(feature = "tcp-sack")]
+            received_sack: &[],
         }
     }
 
@@ -1800,6 +1828,16 @@ impl<'d> TcpSocketState<'d> {
         // acknowledges exactly the greatest ACK received so far), so it
         // neither counts towards fast retransmit nor resets the count.
         if !old_ack && let Some(ack_number) = repr.ack_number {
+            #[cfg(feature = "tcp-sack")]
+            if self.send_sack && self.syn_acked && repr.control != TcpControl::Syn {
+                let outstanding = (self.send_max - ack_number).min(self.tx_buffer.len());
+                self.scoreboard.update(ack_number, outstanding, repr.received_sack);
+                if ack_number != self.send_unack && self.scoreboard.partial_ack(ack_number) {
+                    self.pending_fast_retransmit = true;
+                } else if ack_all {
+                    self.pending_fast_retransmit = false;
+                }
+            }
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
@@ -2296,6 +2334,13 @@ impl<'d> TcpSocketState<'d> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.send_next = self.send_unack;
+                #[cfg(feature = "tcp-sack")]
+                {
+                    // RFC 2018 section 5.1: a receiver may renege. Start over
+                    // from the cumulative ACK on a retransmission timeout.
+                    self.scoreboard = Default::default();
+                    self.pending_fast_retransmit = false;
+                }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -2308,6 +2353,8 @@ impl<'d> TcpSocketState<'d> {
                 self.congestion_controller.on_loss(now, in_flight);
 
                 self.pending_fast_retransmit = true;
+                #[cfg(feature = "tcp-sack")]
+                self.scoreboard.enter_recovery(self.send_max);
             }
 
             // The retransmission goes out below if it can, which arms the timer
@@ -2338,6 +2385,24 @@ impl<'d> TcpSocketState<'d> {
             };
         }
 
+        // A synchronized socket with all queued bytes in flight has already
+        // counted its retransmission and connection deadlines above. A pure
+        // receiver often reaches the same point between packets.
+        if self.state == State::Established
+            && self.syn_acked
+            && !self.pending_fast_retransmit
+            && self.keep_alive.is_none()
+            && matches!(
+                self.timer,
+                Timer::Idle { keep_alive_at: None } | Timer::Retransmit { .. }
+            )
+            && self.tx_start() + self.tx_buffer.len() == self.send_next
+            && self.acks_owed == 0
+            && !self.ack_due(clock)
+        {
+            return Ok(());
+        }
+
         // Route the destination now, before building anything: the egress
         // interface's MTU feeds the MSS, which segment sizing depends on. The
         // decision is handed to `emit` so the packets are never routed a second
@@ -2350,7 +2415,7 @@ impl<'d> TcpSocketState<'d> {
         // no longer ours is treated exactly like a routing failure: dropped at
         // emit, socket unaffected. The address may come back (e.g. a DHCP
         // renewal), and the retransmit timer owns recovery in the meantime.
-        let route = if cx.has_ip_addr(tuple.local.addr) {
+        let route = if cx.has_local_endpoint(tuple.local.addr, self.binding) {
             cx.route(self.binding, &tuple.remote.addr)
         } else {
             debug!(
@@ -2370,7 +2435,6 @@ impl<'d> TcpSocketState<'d> {
         }
 
         let hop_limit = self.hop_limit.unwrap_or(64);
-        let mut send = |repr: TcpRepr| emit(cx, route, tuple.local.addr, tuple.remote.addr, hop_limit, repr);
 
         // The largest segment our MTU allows. See RFC 6691 for an explanation of
         // this calculation.
@@ -2408,6 +2472,31 @@ impl<'d> TcpSocketState<'d> {
             timestamp: self.timestamp_repr(now, self.ts_recent),
             payload: &[],
             payload2: &[],
+            #[cfg(feature = "tcp-sack")]
+            received_sack: &[],
+        };
+
+        #[cfg(feature = "tx-scatter-gather")]
+        let route = route.map(|mut route| {
+            if !self.tx_buffer.is_empty() {
+                route.vectored = cx.vectored_prefix(&route, tuple.local.addr, tuple.remote.addr, IpProtocol::Tcp);
+            }
+            route
+        });
+
+        let options_len = repr.header_len() - TCP_HEADER_LEN;
+        let mss = local_mss.min(self.send_mss).saturating_sub(options_len);
+        #[cfg(feature = "tcp-segmentation-offload")]
+        let offload = route.and_then(|r| cx.tcp_segmentation(&r, tuple.remote.addr));
+        let mut send = |repr: TcpRepr| {
+            #[cfg(feature = "tcp-segmentation-offload")]
+            let route = route.map(|mut r| {
+                if repr.payload_len() > mss {
+                    r.segmentation = offload.map(|(dest, _)| (dest, mss as u16));
+                }
+                r
+            });
+            emit(cx, route, tuple.local.addr, tuple.remote.addr, hop_limit, repr)
         };
 
         // The data segment that reaches the end of the transmit buffer carries a
@@ -2473,14 +2562,14 @@ impl<'d> TcpSocketState<'d> {
                 // The largest payload we can send in one segment, limited by the MSS
                 // the remote is willing to accept and by our MTU. Per RFC 6691 §2 the
                 // MSS counts payload only and excludes TCP options.
-                let options_len = repr.header_len() - TCP_HEADER_LEN;
-                let mss = local_mss.min(self.send_mss).saturating_sub(options_len);
 
                 // A fast retransmit resends the earliest unacknowledged segment,
                 // whatever the remote and congestion windows say. With the transmit
                 // buffer empty, that's the FIN.
                 if self.pending_fast_retransmit && (tx_len != 0 || want_fin) {
                     let len = mss.min(tx_len);
+                    #[cfg(feature = "tcp-sack")]
+                    let len = self.scoreboard.first_hole(self.send_unack, len);
                     let control = data_control(0, len);
                     self.send_segment(clock, &mut send, &repr, control, 0, len)?;
                     self.pending_fast_retransmit = false;
@@ -2495,6 +2584,20 @@ impl<'d> TcpSocketState<'d> {
                 loop {
                     let offset = self.send_next - tx_start;
                     let len = limit.saturating_sub(offset).min(mss);
+                    #[cfg(feature = "tcp-segmentation-offload")]
+                    let len = if len == mss
+                        && mss != 0
+                        && self.send_next == self.send_max
+                        && let Some((_, maximum)) = offload
+                    {
+                        // Aggregate complete wire segments. Nagle still decides
+                        // whether the final short segment can go out separately.
+                        let room = maximum.saturating_sub(ip_header_len + repr.header_len());
+                        let available = limit.saturating_sub(offset).min(room);
+                        (available / mss * mss).max(len)
+                    } else {
+                        len
+                    };
                     let control = data_control(offset, len);
                     if len == 0 && control != TcpControl::Fin {
                         break;
@@ -2614,10 +2717,7 @@ impl<'d> TcpSocketState<'d> {
 
         // The ring buffer hands out contiguous slices, so a segment straddling its
         // wrap point comes as two chunks.
-        let payload = self.tx_buffer.get_allocated(offset, len);
-        let payload2 = self
-            .tx_buffer
-            .get_allocated(offset + payload.len(), len - payload.len());
+        let (payload, payload2) = self.tx_buffer.allocated_slices(offset, len);
         let seq_number = if control == TcpControl::Syn {
             self.send_unack
         } else if len != 0 || control == TcpControl::Fin {
@@ -2760,6 +2860,14 @@ pub(crate) fn process_icmp_error(
     remote: SocketAddr,
     seq: TcpSeqNumber,
 ) {
+    #[cfg(feature = "socket-hashmap")]
+    {
+        let keys = crate::storage::socket_index::flow_scopes(None).map(|scope| (scope, local, remote));
+        if let Some(i) = sockets.best(keys, |socket| (socket.state != State::Closed).then_some(0)) {
+            sockets.get_mut(i).process_icmp_error(error, seq);
+        }
+    }
+    #[cfg(not(feature = "socket-hashmap"))]
     for (_, socket) in sockets.iter_mut() {
         if socket.state != State::Closed
             && let Some(tuple) = &socket.tuple
@@ -2793,6 +2901,18 @@ pub(crate) fn transmit(
     if let Err(blocked) = cx.can_transmit_route(&route) {
         trace!("interface has no room for segment to {}, holding it back", dst_addr);
         return Err(blocked);
+    }
+    #[cfg(feature = "tx-scatter-gather")]
+    if !repr.payload.is_empty()
+        && let Some(result) = cx.transmit_vectored(
+            &route,
+            src_addr,
+            dst_addr,
+            hop_limit,
+            crate::stack::vectored::Transport::Tcp(&repr),
+        )
+    {
+        return result;
     }
     let Some(buf) = build_tcp_packet(
         &cx.inner.buffers,
@@ -3132,6 +3252,18 @@ impl<'d> TcpSocket<'_, 'd> {
         // bound to different interfaces coexist, and a segment arrives on
         // exactly one interface.
         let (sockets, index) = (&self.sockets, self.index);
+        #[cfg(feature = "socket-hashmap")]
+        let tuple_in_use = |local: SocketAddr| {
+            sockets.contains_other(
+                (
+                    crate::storage::socket_index::FlowScope::Bound(binding.iface()),
+                    local,
+                    remote,
+                ),
+                index,
+            )
+        };
+        #[cfg(not(feature = "socket-hashmap"))]
         let tuple_in_use = |local: SocketAddr| {
             sockets
                 .iter()
@@ -3169,6 +3301,8 @@ impl<'d> TcpSocket<'_, 'd> {
             s.send_ts_offset = send_ts_offset;
         }
         s.check_invariants();
+        #[cfg(feature = "socket-hashmap")]
+        self.sockets.refresh(self.index);
         Ok(())
     }
 
@@ -3196,6 +3330,8 @@ impl<'d> TcpSocket<'_, 'd> {
         s.reset();
         token.start_syn_received(s, self.tx.rand());
         s.check_invariants();
+        #[cfg(feature = "socket-hashmap")]
+        self.sockets.refresh(self.index);
         Ok(())
     }
 
@@ -3632,6 +3768,8 @@ mod test {
         timestamp: None,
         payload: &[],
         payload2: &[],
+        #[cfg(feature = "tcp-sack")]
+        received_sack: &[],
     };
     const RECV_TEMPL: TcpRepr<'static> = TcpRepr {
         src_port: LOCAL_PORT,
@@ -3650,6 +3788,8 @@ mod test {
         timestamp: None,
         payload: &[],
         payload2: &[],
+        #[cfg(feature = "tcp-sack")]
+        received_sack: &[],
     };
 
     // =========================================================================================//
@@ -4029,6 +4169,8 @@ mod test {
                     sent.push(TcpRepr {
                         payload,
                         payload2: &[],
+                        #[cfg(feature = "tcp-sack")]
+                        received_sack: &[],
                         ..repr
                     });
                     Ok(())
@@ -9271,6 +9413,44 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "tcp-sack")]
+    fn fast_retransmit_resends_only_the_holes_reported_by_sack() {
+        let mut s = socket_established();
+        s.send_sack = true;
+        s.send_mss = 3;
+        let base = LOCAL_SEQ + 1;
+        let mut ack = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(base),
+            ..SEND_TEMPL
+        };
+        send!(s, ack);
+        s.view().send_slice(b"abcdefghijkl").unwrap();
+        assert_eq!(dispatch_all(&mut s, Instant::from_millis(1)).len(), 4);
+        let mut blocks = [0; 16];
+        for (slot, offset) in blocks.chunks_exact_mut(4).zip([2, 6, 8, 12]) {
+            slot.copy_from_slice(&((base + offset).0 as u32).to_be_bytes());
+        }
+        ack.received_sack = &blocks;
+        for t in 2..5 {
+            send!(s, time t, ack);
+        }
+        let sent = dispatch_all(&mut s, Instant::from_millis(5));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].seq_number, sent[0].payload), (base, &b"ab"[..]));
+        assert_eq!(s.tx_buffer.len(), 12);
+        ack.ack_number = Some(base + 6);
+        send!(s, time 6, ack);
+        let sent = dispatch_all(&mut s, Instant::from_millis(7));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].seq_number, sent[0].payload), (base + 6, &b"gh"[..]));
+        // The receiver may renege on its earlier reports. On timeout the full
+        // segment at the cumulative ACK must be sent again.
+        let sent = dispatch_all(&mut s, Instant::from_secs(60));
+        assert_eq!((sent[0].seq_number, sent[0].payload), (base + 6, &b"ghi"[..]));
+    }
+
+    #[test]
     fn test_fast_retransmit_after_triple_duplicate_ack() {
         let mut s = socket_established();
         s.send_mss = 3;
@@ -14499,6 +14679,8 @@ mod stack_test {
         timestamp: None,
         payload: &[],
         payload2: &[],
+        #[cfg(feature = "tcp-sack")]
+        received_sack: &[],
     };
 
     fn stack() -> (Stack<'static>, TestDevice) {
@@ -14645,6 +14827,77 @@ mod stack_test {
             assert!(tcp.fin());
             assert_eq!(tcp.seq_number(), LOCAL_SEQ + 1 + 5);
         });
+    }
+
+    #[cfg(all(feature = "tcp-segmentation-offload", feature = "tcp-listener"))]
+    #[test]
+    fn segmentation_matches_software_after_the_handshake() {
+        fn send(limit: u16) -> TestDevice {
+            let mut dev = TestDevice::new(Medium::Ip).with_mtu(576);
+            dev.segmentation.ipv4 = limit;
+            let mut stack = Stack::new(crate::buffers::test_pool(), 0);
+            let iface = dev.install(&mut stack, HardwareAddress::Ip);
+            stack
+                .iface(iface)
+                .add_ip_addr(IpCidr::new(LOCAL_ADDR.into(), 24))
+                .unwrap();
+            let listener = stack.add_tcp_listener().unwrap();
+            stack.tcp_listener(listener).listen(LOCAL_PORT).unwrap();
+            dev.rx.borrow_mut().push_back(tcp_packet(&TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                max_seg_size: Some(128),
+                ..SEND_TEMPL
+            }));
+            stack.poll(Instant::ZERO);
+            let token = stack.tcp_listener(listener).accept().unwrap();
+            let h = stack
+                .add_tcp_socket_with_bufs(vec![0; 64].leak(), vec![0; 512].leak())
+                .unwrap();
+            stack.tcp_socket(h).accept(token).unwrap();
+            stack.poll(Instant::ZERO);
+            parse_tx(&mut dev.tx.borrow_mut().remove(0), |p| assert!(p.syn()));
+            dev.rx.borrow_mut().push_back(tcp_packet(&TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }));
+            stack.poll(Instant::from_millis(1));
+            let payload: Vec<_> = (0..512).map(|i| (i % 251) as u8).collect();
+            assert_eq!(stack.tcp_socket(h).send_slice(&payload), Ok(payload.len()));
+            dev.room.set(Some(0));
+            stack.poll(Instant::from_millis(2));
+            assert!(dev.tx.borrow().is_empty() && dev.superpackets.borrow().is_empty());
+            dev.room.set(None);
+            stack.poll(Instant::from_millis(3));
+            dev
+        }
+
+        let software = send(0);
+        let offloaded = send(1530);
+        assert!(offloaded.tx.borrow().is_empty());
+        let mut superpackets = offloaded.superpackets.borrow_mut();
+        assert_eq!(superpackets.len(), 1);
+        let (mss, bytes) = &mut superpackets[0];
+        assert_eq!(*mss, 128);
+        let mut ip = Ipv4Packet::new_checked(bytes).unwrap();
+        assert_eq!(ip.checksum(), 0);
+        let tcp = TcpPacket::new_checked(ip.payload_mut()).unwrap();
+        assert_eq!(tcp.checksum(), 0);
+        let mut frames = software.tx.borrow_mut();
+        assert_eq!(frames.len(), 4);
+        for (i, (frame, chunk)) in frames
+            .iter_mut()
+            .zip(tcp.payload().chunks(usize::from(*mss)))
+            .enumerate()
+        {
+            parse_tx(frame, |segment| {
+                assert_eq!(segment.seq_number(), tcp.seq_number() + i * usize::from(*mss));
+                assert_eq!(segment.ack_number(), tcp.ack_number());
+                assert_eq!(segment.payload(), chunk);
+                assert_eq!(segment.psh(), tcp.psh() && i == 3);
+            });
+        }
     }
 
     #[test]

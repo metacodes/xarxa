@@ -273,6 +273,14 @@ impl<T, const N: usize> Default for Slab<T, N> {
     }
 }
 
+impl<T, const N: usize> Slab<T, N> {
+    pub fn visit_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for (_, value) in self.iter_mut() {
+            f(value);
+        }
+    }
+}
+
 impl<T: fmt::Debug, const N: usize> fmt::Debug for Slab<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()

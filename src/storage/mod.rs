@@ -20,6 +20,14 @@ mod bounded_deque;
 mod bounded_vec;
 mod maybe_box;
 mod slab;
+#[cfg(feature = "socket-hashmap")]
+pub(crate) mod socket_index;
+#[cfg(not(feature = "socket-hashmap"))]
+#[allow(unused_imports)]
+pub(crate) use slab::Slab as SocketSlab;
+#[cfg(feature = "socket-hashmap")]
+#[allow(unused_imports)]
+pub(crate) use socket_index::SocketSlab;
 mod vec;
 
 // Which containers are used depends on the enabled features.

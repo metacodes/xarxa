@@ -1,5 +1,8 @@
 //! The network stack.
 
+#[cfg(all(feature = "tx-scatter-gather", any(feature = "tcp", feature = "udp")))]
+pub(crate) mod vectored;
+
 use crate::Pool;
 use crate::buffers::{Buf, Buffers};
 use crate::config::IFACE_COUNT;
@@ -24,7 +27,11 @@ use crate::error::Full;
 use crate::error::IcmpError;
 #[cfg(feature = "ipv6")]
 use crate::error::Malformed;
-#[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+#[cfg(any(
+    feature = "ipv4-fragmentation",
+    feature = "ipv6-fragmentation",
+    feature = "sixlowpan-fragmentation"
+))]
 use crate::fragmentation::Fragmenter;
 #[cfg(all(feature = "icmp-errors", any(feature = "udp", feature = "tcp")))]
 use crate::icmp_error::parse_quoted_packet;
@@ -38,7 +45,11 @@ use crate::neighbor::{Answer as NeighborAnswer, Key as NeighborKey, NeighborCach
 use crate::rand::Rand;
 #[cfg(feature = "_raw")]
 use crate::raw::{RawHandle, RawSocket, RawSocketIter, RawSocketState};
-#[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
+#[cfg(any(
+    feature = "ipv4-reassembly",
+    feature = "ipv6-reassembly",
+    feature = "sixlowpan-reassembly"
+))]
 use crate::reassembly::FragmentsBuffer;
 use crate::route::Routes;
 #[cfg(any(feature = "packetmeta-timestamp", feature = "loopback"))]
@@ -59,20 +70,24 @@ pub struct Stack<'d> {
     pub(crate) ifaces: Slab<IfaceState<'d>, IFACE_COUNT>,
     #[allow(unused)]
     pub(crate) sockets: Sockets<'d>,
-    #[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
+    #[cfg(any(
+        feature = "ipv4-reassembly",
+        feature = "ipv6-reassembly",
+        feature = "sixlowpan-reassembly"
+    ))]
     pub(crate) fragments: FragmentsBuffer,
 }
 
 /// The stack's socket storage, one slab per socket type.
 pub(crate) struct Sockets<'d> {
     #[cfg(feature = "udp")]
-    pub(crate) udp: Slab<UdpSocketState, UDP_SOCKET_COUNT>,
+    pub(crate) udp: crate::storage::SocketSlab<UdpSocketState, UDP_SOCKET_COUNT>,
     #[cfg(feature = "_raw")]
-    pub(crate) raw: Slab<RawSocketState, RAW_SOCKET_COUNT>,
+    pub(crate) raw: crate::storage::SocketSlab<RawSocketState, RAW_SOCKET_COUNT>,
     #[cfg(feature = "tcp")]
-    pub(crate) tcp: Slab<TcpSocketState<'d>, TCP_SOCKET_COUNT>,
+    pub(crate) tcp: crate::storage::SocketSlab<TcpSocketState<'d>, TCP_SOCKET_COUNT>,
     #[cfg(feature = "tcp-listener")]
-    pub(crate) tcp_listeners: Slab<TcpListenerState, TCP_LISTENER_COUNT>,
+    pub(crate) tcp_listeners: crate::storage::SocketSlab<TcpListenerState, TCP_LISTENER_COUNT>,
     /// Only TCP sockets hold lent storage; without them `'d` is unused.
     #[cfg(not(feature = "tcp"))]
     _lent: core::marker::PhantomData<&'d mut ()>,
@@ -83,6 +98,8 @@ pub(crate) struct Sockets<'d> {
 /// Separate from `Stack` so that its methods can borrow an interface from `Stack::ifaces`
 /// while taking `&mut self`.
 pub(crate) struct StackInner {
+    #[cfg(all(feature = "rdnss", feature = "dns"))]
+    last_iface_instance: u64,
     /// The pool the stack allocates its packet buffers from, and how many of
     /// them are kept free.
     pub(crate) buffers: Buffers,
@@ -277,7 +294,10 @@ impl TxWait {
         let _ = inner;
         let over = match *self {
             TxWait::None => return false,
-            TxWait::Iface(iface) => ifaces.get_mut(iface.index()).can_transmit_new_packet().is_ok(),
+            TxWait::Iface(handle) => {
+                let iface = ifaces.get_mut(handle.index());
+                !iface.link_up() || iface.can_transmit_new_packet().is_ok()
+            }
             #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
             TxWait::Neighbor(key) => !inner.neighbor_cache.has_parked(&key),
         };
@@ -390,6 +410,10 @@ impl From<Option<IfaceHandle>> for IfaceBinding {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EgressRoute {
+    #[cfg(all(feature = "tx-scatter-gather", any(feature = "tcp", feature = "udp")))]
+    pub(crate) vectored: Option<vectored::Prefix>,
+    #[cfg(feature = "tcp-segmentation-offload")]
+    pub(crate) segmentation: Option<(HardwareAddress, u16)>,
     pub(crate) iface: IfaceHandle,
     /// The address to resolve on the link: the destination itself when on-link
     /// (or broadcast/multicast), else the gateway from the routing table.
@@ -411,8 +435,12 @@ impl EgressRoute {
     /// A route out of `iface` to `next_hop`.
     fn new(iface: &IfaceState<'_>, next_hop: IpAddr) -> Self {
         EgressRoute {
+            #[cfg(all(feature = "tx-scatter-gather", any(feature = "tcp", feature = "udp")))]
+            vectored: None,
             iface: iface.handle,
             next_hop,
+            #[cfg(feature = "tcp-segmentation-offload")]
+            segmentation: None,
             ip_mtu: iface.ip_mtu,
             ip_headroom: iface.ip_headroom,
             #[cfg(feature = "loopback")]
@@ -534,6 +562,20 @@ impl TxContext<'_, '_> {
         self.ifaces.iter().any(|(_, iface)| iface.has_ip_addr(addr))
     }
 
+    /// A local endpoint can also be an address accepted through an AnyIP prefix.
+    #[cfg(any(feature = "udp", feature = "tcp"))]
+    pub(crate) fn has_local_endpoint(&self, addr: IpAddr, _binding: IfaceBinding) -> bool {
+        #[cfg(feature = "any-ip")]
+        if self
+            .ifaces
+            .iter()
+            .any(|(_, iface)| _binding.matches(iface.handle) && iface.any_ip_accepts(addr, &self.inner.routes))
+        {
+            return true;
+        }
+        self.has_ip_addr(addr)
+    }
+
     /// Whether `addr` can be the remote end of a connection: a unicast address
     /// that is not ours, nor a broadcast address of one of our subnets. With
     /// `loopback`, also a loopback address or one of ours.
@@ -549,14 +591,14 @@ impl TxContext<'_, '_> {
     /// Whether `src_addr` may be the source of a packet sent over `route`: it
     /// is ours, and a loopback address only goes to the stack itself.
     #[cfg(feature = "udp")]
-    pub(crate) fn is_source_for(&self, src_addr: IpAddr, route: &EgressRoute) -> bool {
+    pub(crate) fn is_source_for(&self, src_addr: IpAddr, route: &EgressRoute, binding: IfaceBinding) -> bool {
         #[cfg(feature = "loopback")]
         if src_addr.is_loopback() && !route.loopback {
             return false;
         }
         #[cfg(not(feature = "loopback"))]
         let _ = route;
-        self.has_ip_addr(src_addr)
+        self.has_local_endpoint(src_addr, binding)
     }
 
     /// Whether a socket may bind its local address to this address.
@@ -569,9 +611,17 @@ impl TxContext<'_, '_> {
     ///
     /// Wildcards (absent or unspecified addresses) never reach here.
     #[cfg(feature = "udp")]
-    pub(crate) fn is_bindable_addr(&self, addr: &IpAddr) -> bool {
+    pub(crate) fn is_bindable_addr(&self, addr: &IpAddr, _binding: IfaceBinding) -> bool {
         #[cfg(feature = "loopback")]
         if addr.is_loopback() {
+            return true;
+        }
+        #[cfg(feature = "any-ip")]
+        if self
+            .ifaces
+            .iter()
+            .any(|(_, iface)| _binding.matches(iface.handle) && iface.any_ip_accepts(*addr, &self.inner.routes))
+        {
             return true;
         }
         addr.is_multicast() || is_own_or_broadcast(self.ifaces, addr)
@@ -630,6 +680,40 @@ impl TxContext<'_, '_> {
         self.ifaces.get_mut(route.iface.index()).can_transmit_new_packet()
     }
 
+    /// Offload only after neighbor resolution, so a parked packet always has
+    /// its ordinary on-wire representation.
+    #[cfg(feature = "tcp-segmentation-offload")]
+    pub(crate) fn tcp_segmentation(&self, route: &EgressRoute, dst: IpAddr) -> Option<(HardwareAddress, usize)> {
+        if route.is_loopback() {
+            return None;
+        }
+        let iface = self.ifaces.get(route.iface.index());
+        let caps = iface.caps.tcp_segmentation;
+        let maximum = match dst {
+            #[cfg(feature = "ipv4")]
+            IpAddr::V4(_) => caps.ipv4,
+            #[cfg(feature = "ipv6")]
+            IpAddr::V6(_) => caps.ipv6,
+        };
+        let room = usize::from(maximum).min(self.inner.buf_capacity - route.ip_headroom);
+        if room <= route.ip_mtu {
+            return None;
+        }
+        match iface.medium() {
+            #[cfg(feature = "medium-ethernet")]
+            Medium::Ethernet if route.next_hop.is_unicast() => {
+                match self.inner.neighbor_cache.lookup(&(route.iface, route.next_hop)) {
+                    NeighborAnswer::Found(addr) => Some((addr, room)),
+                    _ => None,
+                }
+            }
+            #[cfg(feature = "medium-ip")]
+            Medium::Ip => Some((HardwareAddress::Ip, room)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Which checksums the egress interface computes itself, so the stack
     /// doesn't do it in software. None for a packet to the stack itself: the
     /// interface it is received on checks them like any other.
@@ -637,6 +721,10 @@ impl TxContext<'_, '_> {
     /// # Panics
     /// Panics if the handle is stale (the interface was removed).
     pub(crate) fn checksum_caps(&self, route: &EgressRoute) -> ChecksumCapabilities {
+        #[cfg(feature = "tcp-segmentation-offload")]
+        if route.segmentation.is_some() {
+            return ChecksumCapabilities::all_offloaded();
+        }
         if route.is_loopback() {
             return ChecksumCapabilities::default();
         }
@@ -695,9 +783,15 @@ impl TxContext<'_, '_> {
             // next hop is the destination itself, resolved to a
             // broadcast/multicast hardware address.
             // TODO: let the send API pick the interface for unbound sockets.
-            AddrClass::Broadcast => return candidates.next().map(|(_, iface)| EgressRoute::new(iface, *dst_addr)),
+            AddrClass::Broadcast => {
+                return candidates
+                    .find(|(_, iface)| iface.link_up())
+                    .map(|(_, iface)| EgressRoute::new(iface, *dst_addr));
+            }
             AddrClass::Multicast(scope) if scope > ip_scope::INTERFACE_LOCAL => {
-                return candidates.next().map(|(_, iface)| EgressRoute::new(iface, *dst_addr));
+                return candidates
+                    .find(|(_, iface)| iface.link_up())
+                    .map(|(_, iface)| EgressRoute::new(iface, *dst_addr));
             }
             #[cfg(feature = "loopback")]
             AddrClass::Loopback => {
@@ -717,11 +811,15 @@ impl TxContext<'_, '_> {
             return None;
         }
 
-        if let Some((_, iface)) = candidates.find(|(_, iface)| iface.in_same_network(dst_addr)) {
+        if let Some((_, iface)) = candidates.find(|(_, iface)| iface.link_up() && iface.in_same_network(dst_addr)) {
             return Some(EgressRoute::new(iface, *dst_addr));
         }
 
-        let route = self.inner.routes.lookup(binding, dst_addr)?;
+        let route = self.inner.routes.lookup(dst_addr, |handle| {
+            binding.matches(handle)
+                && self.ifaces.next_occupied(handle.index()) == Some(handle.index())
+                && self.ifaces.get(handle.index()).link_up()
+        })?;
         Some(EgressRoute::new(self.ifaces.get(route.iface.index()), route.via_router))
     }
 
@@ -731,7 +829,7 @@ impl TxContext<'_, '_> {
     pub(crate) fn first_ethernet_iface(&self) -> Option<IfaceHandle> {
         self.ifaces
             .iter()
-            .find(|(_, iface)| iface.medium() == Medium::Ethernet)
+            .find(|(_, iface)| iface.medium() == Medium::Ethernet && iface.link_up())
             .map(|(_, iface)| iface.handle)
     }
 
@@ -757,7 +855,8 @@ impl TxContext<'_, '_> {
         if let IpAddr::V6(dst) = dst_addr
             && dst.is_link_local()
         {
-            return Some(EgressRoute::new(self.ifaces.get(arrival.index()), *dst_addr));
+            let iface = self.ifaces.get(arrival.index());
+            return iface.link_up().then(|| EgressRoute::new(iface, *dst_addr));
         }
 
         self.route(IfaceBinding::Any, dst_addr)
@@ -803,6 +902,18 @@ impl TxContext<'_, '_> {
             return self.inner.loop_back(route.iface, buf);
         }
         let iface = self.ifaces.get_mut(route.iface.index());
+        #[cfg(feature = "tcp-segmentation-offload")]
+        if let Some((_dest, mss)) = route.segmentation {
+            #[cfg(feature = "medium-ethernet")]
+            #[allow(irrefutable_let_patterns)] // Ethernet may be the only medium.
+            if let HardwareAddress::Ethernet(mac) = _dest {
+                push_ethernet_header(&mut buf, mac, iface.ethernet_addr(), ethertype);
+            }
+            return iface
+                .driver
+                .transmit_segmented(buf, mss)
+                .map_err(|buf| (Blocked::DeviceBusy, buf));
+        }
         self.inner.transmit_ip(iface, dst_addr, route.next_hop, buf, ethertype)
     }
 
@@ -919,6 +1030,8 @@ impl<'d> Stack<'d> {
 
         Self {
             inner: StackInner {
+                #[cfg(all(feature = "rdnss", feature = "dns"))]
+                last_iface_instance: 0,
                 buffers,
                 buf_capacity,
                 #[cfg(feature = "packetmeta-timestamp")]
@@ -945,17 +1058,21 @@ impl<'d> Stack<'d> {
             ifaces: Slab::new(),
             sockets: Sockets {
                 #[cfg(feature = "udp")]
-                udp: Slab::new(),
+                udp: crate::storage::SocketSlab::new(),
                 #[cfg(feature = "_raw")]
-                raw: Slab::new(),
+                raw: crate::storage::SocketSlab::new(),
                 #[cfg(feature = "tcp")]
-                tcp: Slab::new(),
+                tcp: crate::storage::SocketSlab::new(),
                 #[cfg(feature = "tcp-listener")]
-                tcp_listeners: Slab::new(),
+                tcp_listeners: crate::storage::SocketSlab::new(),
                 #[cfg(not(feature = "tcp"))]
                 _lent: core::marker::PhantomData,
             },
-            #[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
+            #[cfg(any(
+                feature = "ipv4-reassembly",
+                feature = "ipv6-reassembly",
+                feature = "sixlowpan-reassembly"
+            ))]
             fragments: FragmentsBuffer::new(),
         }
     }
@@ -1045,7 +1162,7 @@ impl<'d> Stack<'d> {
         self.add_iface_inner(driver.into())
     }
 
-    fn add_iface_inner(&mut self, driver: MaybeBox<'d, dyn Driver + 'd>) -> Result<IfaceHandle, AddIfaceError> {
+    fn add_iface_inner(&mut self, mut driver: MaybeBox<'d, dyn Driver + 'd>) -> Result<IfaceHandle, AddIfaceError> {
         let caps = driver.capabilities();
         let medium = Medium::from_driver(caps.medium).ok_or(AddIfaceError::UnsupportedMedium)?;
         // The medium is supported, so an address kind the build does not have is
@@ -1072,7 +1189,15 @@ impl<'d> Stack<'d> {
             .filter(|&room| room >= crate::iface::min_ip_room(medium))
             .ok_or(AddIfaceError::BufferTooSmall)?;
         let ip_mtu = crate::iface::ip_mtu(medium, &caps).min(ip_room);
+        #[cfg(all(feature = "rdnss", feature = "dns"))]
+        let instance = {
+            self.inner.last_iface_instance += 1;
+            self.inner.last_iface_instance
+        };
+        let last_link_state = driver.link_state();
         let index = self.ifaces.add_with(|index| IfaceState {
+            #[cfg(all(feature = "rdnss", feature = "dns"))]
+            instance,
             handle: IfaceHandle::new(index),
             driver,
             medium,
@@ -1090,11 +1215,19 @@ impl<'d> Stack<'d> {
             dhcpv4_server: None,
             #[cfg(feature = "slaac")]
             slaac: None,
-            last_link_state: crate::driver::LinkState::Down,
+            #[cfg(feature = "any-ip")]
+            any_ip: false,
+            #[cfg(feature = "ipv6-dad")]
+            dad: Default::default(),
+            last_link_state,
             rx_starved: false,
             #[cfg(feature = "multicast")]
             multicast: crate::multicast::State::new(),
-            #[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+            #[cfg(any(
+                feature = "ipv4-fragmentation",
+                feature = "ipv6-fragmentation",
+                feature = "sixlowpan-fragmentation"
+            ))]
             fragmenter: Fragmenter::Idle,
             #[cfg(feature = "medium-ieee802154")]
             sixlowpan,
@@ -1185,6 +1318,8 @@ impl<'d> Stack<'d> {
     pub fn remove_iface(&mut self, handle: IfaceHandle) {
         let iface = self.ifaces.get_mut(handle.index());
         self.inner.buffers.set_starved(&mut iface.rx_starved, false);
+        #[cfg(feature = "ipv6-reassembly")]
+        Self::clear_ipv6_fragments(&mut self.fragments, handle);
         self.ifaces.remove(handle.index());
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         self.inner.neighbor_cache.clear_iface(handle);
@@ -1294,7 +1429,14 @@ impl<'d> Stack<'d> {
     /// Panics if the handle is stale (the socket was already removed).
     #[cfg(feature = "_raw")]
     pub fn raw_socket(&mut self, handle: RawHandle) -> RawSocket<'_, 'd> {
+        #[cfg(feature = "socket-hashmap")]
+        let (entry, state) = self.sockets.raw.entry(handle.index());
         RawSocket {
+            #[cfg(feature = "socket-hashmap")]
+            entry,
+            #[cfg(feature = "socket-hashmap")]
+            state,
+            #[cfg(not(feature = "socket-hashmap"))]
             state: self.sockets.raw.get_mut(handle.index()),
             tx: TxContext {
                 inner: &mut self.inner,
@@ -1508,12 +1650,31 @@ impl<'d> Stack<'d> {
         doc = "link state changes. `poll` then wakes the UDP and raw sockets that were waiting for that room."
     )]
     pub fn poll(&mut self, timestamp: Instant) -> Instant {
+        self.poll_inner::<false>(timestamp, 0)
+    }
+
+    /// Like [`poll`](Self::poll), but receive at most `budget` frames from each
+    /// driver before returning to the application. Timers and egress still run
+    /// on every call. If any interface exhausts its budget, the returned
+    /// deadline is `timestamp`: drain the sockets and poll again.
+    ///
+    /// This bounds the time spent draining a busy interface and lets a socket
+    /// consumer free space before the next burst. A budget no larger than the
+    /// receive queue is useful for datagram sockets.
+    pub fn poll_with_budget(&mut self, timestamp: Instant, budget: core::num::NonZeroUsize) -> Instant {
+        self.poll_inner::<true>(timestamp, budget.get())
+    }
+
+    fn poll_inner<const BOUNDED: bool>(&mut self, timestamp: Instant, budget: usize) -> Instant {
         let now = timestamp;
 
         // Everything below that has timers checks them against this clock. The ones
         // that haven't fired count toward when to poll next.
         #[allow(unused_mut)]
         let mut clock = Clock::new(timestamp);
+
+        #[cfg(feature = "ipv6-reassembly")]
+        self.expire_ipv6_fragments(&mut clock);
 
         // Expire once before doing work, so expired things aren't used.
         // Do it with a throwaway clock to not count deadlines, since
@@ -1525,6 +1686,48 @@ impl<'d> Stack<'d> {
         #[cfg(feature = "packetmeta-timestamp")]
         for (_, iface) in self.ifaces.iter_mut() {
             iface.drain_tx_timestamps(&mut self.inner.tx_timestamps);
+        }
+
+        // Sample every link before ingress: a reply may go out a different
+        // interface, including one we have yet to poll.
+        for (_, iface) in self.ifaces.iter_mut() {
+            let state = iface.driver.link_state();
+            if state == iface.last_link_state {
+                continue;
+            }
+            iface.last_link_state = state;
+            #[cfg(feature = "async")]
+            iface.waker.wake();
+            #[cfg(feature = "dhcpv4")]
+            iface.dhcpv4_reset(&mut self.inner);
+            if state == crate::driver::LinkState::Down {
+                #[cfg(feature = "ipv6-reassembly")]
+                Self::clear_ipv6_fragments(&mut self.fragments, iface.handle);
+                self.inner.purge_iface_link_state(iface.handle);
+                #[cfg(feature = "ipv6-dad")]
+                if iface.dad.enabled {
+                    iface.reset_dad();
+                }
+                #[cfg(feature = "rdnss")]
+                if let Some(slaac) = iface.slaac.as_mut() {
+                    slaac.clear_rdnss();
+                }
+                #[cfg(any(
+                    feature = "ipv4-fragmentation",
+                    feature = "ipv6-fragmentation",
+                    feature = "sixlowpan-fragmentation"
+                ))]
+                {
+                    iface.fragmenter = Fragmenter::Idle;
+                }
+            } else {
+                #[cfg(feature = "slaac")]
+                if let Some(slaac) = iface.slaac.as_mut() {
+                    slaac.restart();
+                }
+                #[cfg(feature = "multicast")]
+                iface.multicast.rejoin();
+            }
         }
 
         // The solicitations due go out before anything else, on every interface.
@@ -1551,12 +1754,23 @@ impl<'d> Stack<'d> {
             // its last buffer, the frame may only wait in the stack if a buffer stays
             // free for the driver.
             refill_rx(&mut self.inner.buffers, self.ifaces.get_mut(index), &mut clock);
+            let mut remaining = budget;
             loop {
+                if BOUNDED && remaining == 0 {
+                    clock.poll_again();
+                    break;
+                }
                 let iface = self.ifaces.get_mut(index);
                 #[allow(unused_mut)]
                 let Some(mut buf) = iface.driver.receive() else { break };
+                if BOUNDED {
+                    remaining -= 1;
+                }
                 refill_rx(&mut self.inner.buffers, iface, &mut clock);
                 self.inner.buffers.check_owned(&buf);
+                if !iface.link_up() {
+                    continue;
+                }
                 #[cfg(feature = "packet-log")]
                 {
                     trace!("received on iface {}", index);
@@ -1569,11 +1783,16 @@ impl<'d> Stack<'d> {
             // `inner` has no user in a build with no link layer and no fragmentation.
             #[allow(unused_variables)]
             let Self { inner, ifaces, .. } = self;
+            #[allow(unused_variables)] // A pure IP interface may have no timers or fragmenter.
             let iface = ifaces.get_mut(index);
 
             // Fragments go out before anything else the poll sends on the interface.
             // Those held back for lack of a buffer are retried after TCP, below.
-            #[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+            #[cfg(any(
+                feature = "ipv4-fragmentation",
+                feature = "ipv6-fragmentation",
+                feature = "sixlowpan-fragmentation"
+            ))]
             let _ = inner.fragment_egress(iface);
 
             // Then the packets parked on a neighbor that has resolved. Nothing signals
@@ -1584,42 +1803,29 @@ impl<'d> Stack<'d> {
                 clock.after(POOL_RETRY_DELAY);
             }
 
-            // Spot the link state edges: wake whoever waits on the interface, and on the
-            // way back up restart configuration and report multicast memberships.
-            // The link may have moved to a different network.
-            {
-                let link_state = iface.driver.link_state();
-                if link_state != iface.last_link_state {
-                    iface.last_link_state = link_state;
-                    #[cfg(feature = "async")]
-                    iface.waker.wake();
-                    #[cfg(any(feature = "dhcpv4", feature = "slaac", feature = "multicast"))]
-                    if link_state == crate::driver::LinkState::Up {
-                        #[cfg(feature = "dhcpv4")]
-                        iface.dhcpv4_reset(&mut self.inner);
-                        #[cfg(feature = "slaac")]
-                        if let Some(slaac) = iface.slaac.as_mut() {
-                            slaac.restart();
-                        }
-                        #[cfg(feature = "multicast")]
-                        iface.multicast.rejoin();
-                    }
-                }
+            #[cfg(feature = "dhcpv4")]
+            if iface.link_up() {
+                iface.dhcpv4_poll(inner, &mut clock);
             }
 
-            #[cfg(feature = "dhcpv4")]
-            self.ifaces.get_mut(index).dhcpv4_poll(&mut self.inner, &mut clock);
-
             #[cfg(feature = "dhcpv4-server")]
-            if let Some(server) = &mut self.ifaces.get_mut(index).dhcpv4_server {
+            if let Some(server) = &mut iface.dhcpv4_server {
                 server.expire(clock.now());
             }
 
+            #[cfg(all(
+                feature = "ipv6-dad",
+                any(feature = "medium-ethernet", feature = "medium-ieee802154")
+            ))]
+            iface.dad_poll(inner, &mut clock);
+
             #[cfg(feature = "slaac")]
-            self.ifaces.get_mut(index).slaac_poll(&mut self.inner, &mut clock);
+            iface.slaac_poll(inner, &mut clock);
 
             #[cfg(feature = "multicast")]
-            self.ifaces.get_mut(index).multicast_egress(&mut self.inner, &mut clock);
+            if iface.link_up() {
+                iface.multicast_egress(inner, &mut clock);
+            }
         }
 
         // Receive what the stack sent itself, as if it had arrived on the interface
@@ -1642,7 +1848,7 @@ impl<'d> Stack<'d> {
                 inner: &mut self.inner,
                 ifaces: &mut self.ifaces,
             };
-            for (_, socket) in self.sockets.tcp.iter_mut() {
+            self.sockets.tcp.visit_mut(|socket| {
                 // A segment the device has no room for goes out when the driver wakes
                 // the poll task. Nothing signals a freed buffer, so a segment held back
                 // for lack of one, its own or the one of the fragments ahead of it, is
@@ -1650,12 +1856,16 @@ impl<'d> Stack<'d> {
                 if let Err(Blocked::NoBuffer) = socket.dispatch(&mut cx, &mut clock, crate::tcp::transmit) {
                     clock.after(POOL_RETRY_DELAY);
                 }
-            }
+            });
         }
 
         // Send what the fragmenters still hold, TCP's segments among them (6LoWPAN
         // fragments those), and retry soon what is held back for lack of a buffer.
-        #[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+        #[cfg(any(
+            feature = "ipv4-fragmentation",
+            feature = "ipv6-fragmentation",
+            feature = "sixlowpan-fragmentation"
+        ))]
         for (_, iface) in self.ifaces.iter_mut() {
             if let Err(Blocked::NoBuffer) = self.inner.fragment_egress(iface) {
                 clock.after(POOL_RETRY_DELAY);
@@ -1682,7 +1892,11 @@ impl<'d> Stack<'d> {
         // Expire again with the real clock.
         self.expire(&mut clock);
 
-        #[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
+        #[cfg(any(
+            feature = "ipv4-reassembly",
+            feature = "ipv6-reassembly",
+            feature = "sixlowpan-reassembly"
+        ))]
         self.fragments.assembler.remove_expired(&mut clock);
 
         // What the poll sent itself is received by the next, right away.
@@ -1825,7 +2039,9 @@ impl<'d> Stack<'d> {
             // the DHCP client on, the packet may be for the address being leased,
             // which isn't ours yet, so it is reassembled anyway.
             let iface_state = self.ifaces.get(iface.index());
-            let for_us = iface_state.v4_dst_kind(ipv4_packet.dst_addr()).is_some();
+            let for_us = iface_state
+                .v4_dst_kind(ipv4_packet.dst_addr(), &self.inner.routes)
+                .is_some();
             #[cfg(feature = "dhcpv4")]
             let for_us = for_us || iface_state.dhcpv4.is_some();
             if !for_us {
@@ -1844,6 +2060,7 @@ impl<'d> Stack<'d> {
             trace!("ipv4: fragmented packets not supported");
             return;
         }
+        #[cfg(feature = "ipv4-reassembly")]
         let ipv4_packet = check!(Ipv4Packet::new_checked(&mut buf));
 
         let src_addr = ipv4_packet.src_addr();
@@ -1916,7 +2133,7 @@ impl<'d> Stack<'d> {
 
             let iface = self.ifaces.get(iface.index());
             // Ignore IP packets not directed at us, or broadcast, or any of the multicast groups.
-            let Some(dst) = iface.v4_dst_kind(dst_addr) else {
+            let Some(dst) = iface.v4_dst_kind(dst_addr, &self.inner.routes) else {
                 trace!("Rejecting IPv4 packet; not for us");
                 return;
             };
@@ -2036,12 +2253,32 @@ impl<'d> Stack<'d> {
         // Connected sockets: exact 4-tuple match.
         let mut matched = false;
         let mut result = ProcessResult::None;
-        for (_, socket) in self.sockets.tcp.iter_mut() {
+        #[cfg(feature = "socket-hashmap")]
+        let selected = self.sockets.tcp.best(
+            crate::storage::socket_index::flow_scopes(Some(iface)).map(|binding| {
+                (
+                    binding,
+                    SocketAddr::new(dst_addr, tcp_repr.dst_port),
+                    SocketAddr::new(src_addr, tcp_repr.src_port),
+                )
+            }),
+            |socket| socket.accepts(&src_addr, &dst_addr, &tcp_repr).then_some(0),
+        );
+        #[cfg(feature = "socket-hashmap")]
+        let sockets = selected.map(|index| self.sockets.tcp.get_mut(index)).into_iter();
+        #[cfg(not(feature = "socket-hashmap"))]
+        let sockets = self.sockets.tcp.iter_mut().map(|(_, s)| s);
+        for socket in sockets {
             if socket.binding_matches(iface) && socket.accepts(&src_addr, &dst_addr, &tcp_repr) {
                 matched = true;
                 result = socket.process(now, &src_addr, &dst_addr, &tcp_repr);
                 break;
             }
+        }
+
+        #[cfg(feature = "socket-hashmap")]
+        if let Some(index) = selected {
+            self.sockets.tcp.refresh(index);
         }
 
         if !matched {
@@ -2235,6 +2472,27 @@ impl<'d> Stack<'d> {
         let dst = if self.inner.local_ingress() {
             DstKind::Unicast
         } else {
+            // DAD probes are the one Neighbor Solicitation sent from ::. Keep
+            // that exception local to NDISC, including checksum and hop limit validation.
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            if src_addr.is_unspecified()
+                && ll_src.is_some()
+                && hop_limit == 255
+                && next_header == IpProtocol::Icmpv6
+                && dst_addr.is_solicited_node_multicast()
+            {
+                buf.set_len(IPV6_HEADER_LEN + payload_len);
+                buf.pull_front(IPV6_HEADER_LEN);
+                let packet = check!(Icmpv6Packet::new_checked(&mut buf));
+                if packet.msg_type() == Icmpv6Message::NeighborSolicit
+                    && (self.ifaces.get(iface.index()).checksum_caps().icmpv6.rx
+                        || packet.verify_checksum(&src_addr, &dst_addr))
+                {
+                    self.inner
+                        .process_ndisc_solicit(self.ifaces.get_mut(iface.index()), src_addr, dst_addr, buf, now);
+                }
+                return;
+            }
             // Discard packets whose source can't be a remote host.
             if !src_addr.x_is_unicast() || is_own_or_broadcast(&self.ifaces, &IpAddr::V6(src_addr)) {
                 debug!("ipv6: invalid source address");
@@ -2242,7 +2500,7 @@ impl<'d> Stack<'d> {
             }
 
             let iface = self.ifaces.get(iface.index());
-            let Some(dst) = iface.v6_dst_kind(dst_addr) else {
+            let Some(dst) = iface.v6_dst_kind(dst_addr, &self.inner.routes) else {
                 trace!("Rejecting IPv6 packet; not for us");
                 return;
             };
@@ -2262,14 +2520,64 @@ impl<'d> Stack<'d> {
         // Strip any trailing padding added by the link layer.
         buf.set_len(IPV6_HEADER_LEN + payload_len);
 
+        #[cfg(feature = "ipv6-reassembly")]
+        let mut hop_limit = hop_limit;
+        #[cfg(feature = "ipv6-reassembly")]
+        let mut reassembled = false;
+
         // Hop-by-hop options (RFC 8200 §4.3): walk the options, then continue at the
         // upper-layer header behind the extension header. `l4_offset` is where that
         // header starts, `nh_offset` is the offset of the field naming it, quoted in
         // the "unrecognized next header" error pointer.
-        let (next_header, l4_offset, nh_offset) = if next_header == IpProtocol::HopByHop {
-            match check!(process_hop_by_hop(&buf[IPV6_HEADER_LEN..])) {
-                HopByHopAction::Continue { next_header, ext_len } => {
-                    (next_header, IPV6_HEADER_LEN + ext_len, IPV6_HEADER_LEN)
+        let mut next_header = next_header;
+        let mut l4_offset = IPV6_HEADER_LEN;
+        let mut nh_offset = 6;
+        loop {
+            #[cfg(feature = "ipv6-reassembly")]
+            if next_header == IpProtocol::Ipv6Frag {
+                if reassembled {
+                    return;
+                }
+                let pos = crate::ipv6_frag::Position {
+                    start: l4_offset,
+                    previous: nh_offset,
+                };
+                let Some(packet) = self.reassemble_ipv6(info, buf, pos, now) else {
+                    return;
+                };
+                buf = packet;
+                reassembled = true;
+                // Per-fragment headers may differ. Deliver those from offset zero.
+                next_header = IpProtocol(buf[6]);
+                hop_limit = buf[7];
+                l4_offset = IPV6_HEADER_LEN;
+                nh_offset = 6;
+                continue;
+            }
+            #[cfg(feature = "ipv6-reassembly")]
+            if next_header == IpProtocol::Ipv6Route {
+                let ext = check!(Ipv6ExtHeader::new_checked(&buf[l4_offset..]));
+                if ext.data()[1] != 0 {
+                    return;
+                }
+                next_header = ext.next_header();
+                nh_offset = l4_offset;
+                l4_offset += ext.header_len();
+                continue;
+            }
+            if !(next_header == IpProtocol::HopByHop && l4_offset == IPV6_HEADER_LEN
+                || cfg!(feature = "ipv6-reassembly") && next_header == IpProtocol::Ipv6Opts)
+            {
+                break;
+            }
+            match check!(process_hop_by_hop(&buf[l4_offset..])) {
+                HopByHopAction::Continue {
+                    next_header: next,
+                    ext_len,
+                } => {
+                    next_header = next;
+                    nh_offset = l4_offset;
+                    l4_offset += ext_len;
                 }
                 HopByHopAction::Discard => return,
                 HopByHopAction::DiscardSendError {
@@ -2281,16 +2589,36 @@ impl<'d> Stack<'d> {
                         buf,
                         Icmpv6Message::ParamProblem,
                         Icmpv6ParamProblem::UnrecognizedOption.into(),
-                        pointer,
+                        pointer + (l4_offset - IPV6_HEADER_LEN) as u32,
                         allow_multicast_dst,
                     );
                     return;
                 }
             }
-        } else {
-            // 6 is the offset of the fixed header's next header field.
-            (next_header, IPV6_HEADER_LEN, 6)
-        };
+        }
+
+        #[cfg(feature = "ipv6-reassembly")]
+        if reassembled {
+            let caps = self.ifaces.get(iface.index()).checksum_caps();
+            let payload = &mut buf[l4_offset..];
+            let valid = match next_header {
+                #[cfg(feature = "udp")]
+                IpProtocol::Udp if caps.udp.rx => {
+                    check!(UdpPacket::new_checked(payload)).verify_checksum(&src_addr.into(), &dst_addr.into())
+                }
+                #[cfg(feature = "tcp")]
+                IpProtocol::Tcp if caps.tcp.rx => {
+                    check!(TcpPacket::new_checked(payload)).verify_checksum(&src_addr.into(), &dst_addr.into())
+                }
+                IpProtocol::Icmpv6 if caps.icmpv6.rx => {
+                    check!(Icmpv6Packet::new_checked(payload)).verify_checksum(&src_addr, &dst_addr)
+                }
+                _ => true,
+            };
+            if !valid {
+                return;
+            }
+        }
 
         // Offer the whole packet to IP-mode raw sockets. Protocols the stack itself
         // processes are copied to the socket, everything else is consumed by it.
@@ -2376,7 +2704,10 @@ impl<'d> Stack<'d> {
                 let reply_src = if info.dst == DstKind::Unicast {
                     dst_addr
                 } else {
-                    self.ifaces.get(iface.index()).get_source_address_ipv6(&src_addr)
+                    let Some(src) = self.ifaces.get(iface.index()).get_source_address_ipv6(&src_addr) else {
+                        return;
+                    };
+                    src
                 };
 
                 // Route first: the reply's checksum is the egress interface's to
@@ -2394,9 +2725,10 @@ impl<'d> Stack<'d> {
                 }
                 buf.set_meta(crate::driver::PacketMeta::default());
                 {
+                    let fragmented = cfg!(feature = "ipv6-fragmentation") && IPV6_HEADER_LEN + buf.len() > route.ip_mtu;
                     let mut reply_icmp = Icmpv6Packet::new_unchecked(&mut buf);
                     reply_icmp.set_msg_type(Icmpv6Message::EchoReply);
-                    if !checksum_caps.icmpv6.tx {
+                    if fragmented || !checksum_caps.icmpv6.tx {
                         reply_icmp.fill_checksum(&reply_src, &src_addr);
                     } else {
                         reply_icmp.set_checksum(0);
@@ -2568,7 +2900,9 @@ impl<'d> Stack<'d> {
                 if !src_addr.x_is_unicast() {
                     return;
                 }
-                let reply_src = self.ifaces.get(iface.index()).get_source_address_ipv6(&src_addr);
+                let Some(reply_src) = self.ifaces.get(iface.index()).get_source_address_ipv6(&src_addr) else {
+                    return;
+                };
                 // The error is fed back through local ingress processing rather
                 // than transmitted, so no device is going to fill its checksums in.
                 // No link layer either, so no headroom beyond the IP header.
@@ -2662,7 +2996,10 @@ impl<'d> Stack<'d> {
         let reply_src = if info.dst == DstKind::Unicast {
             dst_addr
         } else {
-            self.ifaces.get(info.iface.index()).get_source_address_ipv6(&src_addr)
+            let Some(src) = self.ifaces.get(info.iface.index()).get_source_address_ipv6(&src_addr) else {
+                return;
+            };
+            src
         };
         let Some((route, checksum_caps)) = self.route_reply(info.iface, &IpAddr::V6(src_addr)) else {
             return;
@@ -2754,7 +3091,7 @@ impl StackInner {
         // Only packets aimed at us may create an unsolicited cache entry. The rest
         // of the ARP traffic on the link is ignored here, before the checks below
         // log anything about it.
-        let for_us = iface.has_ip_addr(target_protocol_addr.into());
+        let for_us = iface.accepts_host(target_protocol_addr.into(), &self.routes);
         if !for_us
             && !self
                 .neighbor_cache
@@ -2834,6 +3171,28 @@ impl StackInner {
         }
 
         let target_addr = icmp_packet.target_addr();
+        if !target_addr.x_is_unicast() {
+            return;
+        }
+        if src_addr.is_unspecified() {
+            if dst_addr != target_addr.solicited_node() {
+                return;
+            }
+            let options = check!(NdiscOptions::new_checked(icmp_packet.payload_mut()));
+            for option in options {
+                if option.option_type() == NdiscOptionType::SourceLinkLayerAddr {
+                    return;
+                }
+                #[cfg(feature = "ipv6-dad")]
+                if option.option_type() == NdiscOptionType::Nonce && iface.dad.own_probe(target_addr, option.data()) {
+                    return;
+                }
+            }
+            #[cfg(feature = "ipv6-dad")]
+            if iface.dad_conflict(target_addr) {
+                return;
+            }
+        }
         let lladdr = check!(ndisc_lladdr_option(
             icmp_packet,
             NdiscOptionType::SourceLinkLayerAddr,
@@ -2841,7 +3200,7 @@ impl StackInner {
         ));
 
         if let Some(lladdr) = lladdr {
-            if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
+            if !lladdr.is_unicast() {
                 return;
             }
             self.fill_neighbor(iface, IpAddr::V6(src_addr), lladdr, now);
@@ -2850,13 +3209,18 @@ impl StackInner {
         // RFC 4861 §7.2.3: the destination is either the target's solicited-node
         // multicast (address resolution) or one of our unicast addresses (a
         // unicast NUD probe). Answer both.
-        if (iface.has_solicited_node(dst_addr) || iface.has_ip_addr(dst_addr.into()))
-            && iface.has_ip_addr(target_addr.into())
+        if (dst_addr == target_addr.solicited_node() || iface.accepts_host(dst_addr.into(), &self.routes))
+            && iface.accepts_host(target_addr.into(), &self.routes)
         {
             // Neighbor advert: NA header (24 bytes) plus the target link-layer
             // address option. Nothing of the solicitation is kept: the buffer is
             // laid out anew, with no copy, and every byte of the advert is
             // written below.
+            let (reply_dst, flags) = if src_addr.is_unspecified() {
+                (IPV6_LINK_LOCAL_ALL_NODES, NdiscNeighborFlags::OVERRIDE)
+            } else {
+                (src_addr, NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE)
+            };
             let mut reply = buf;
             let opt_len = lladdr_option_len(iface.hardware_addr);
             let headroom = iface.ip_headroom + IPV6_HEADER_LEN;
@@ -2872,7 +3236,7 @@ impl StackInner {
                 na.set_msg_type(Icmpv6Message::NeighborAdvert);
                 na.set_msg_code(0);
                 na.clear_reserved();
-                na.set_neighbor_flags(NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE);
+                na.set_neighbor_flags(flags);
                 na.set_target_addr(target_addr);
                 write_lladdr_option(
                     na.payload_mut(),
@@ -2880,12 +3244,12 @@ impl StackInner {
                     iface.hardware_addr,
                 );
                 if !iface.checksum_caps().icmpv6.tx {
-                    na.fill_checksum(&target_addr, &src_addr);
+                    na.fill_checksum(&target_addr, &reply_dst);
                 } else {
                     na.set_checksum(0);
                 }
             }
-            self.transmit_ndisc(iface, reply, target_addr, src_addr);
+            self.transmit_ndisc(iface, reply, target_addr, reply_dst);
         }
     }
 
@@ -2928,6 +3292,10 @@ impl StackInner {
             return;
         }
 
+        #[cfg(feature = "ipv6-dad")]
+        if iface.dad_conflict(target_addr) {
+            return;
+        }
         let ip_addr = IpAddr::V6(target_addr);
         let Some(entry) = self.neighbor_cache.get(iface.handle, ip_addr) else {
             trace!("ndisc: advertisement for unknown target {}, discarded", target_addr);
@@ -3018,7 +3386,10 @@ impl StackInner {
         match hardware_addr {
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(hardware_addr) => {
-                // Only IPv4 is parked larger than the MTU, to be fragmented.
+                #[cfg(feature = "ipv6-fragmentation")]
+                if buf.len() > iface.ip_mtu && matches!(dst_addr, IpAddr::V6(_)) {
+                    return self.fragment_ipv6_kept(iface, HardwareAddress::Ethernet(hardware_addr), buf);
+                }
                 #[cfg(feature = "ipv4-fragmentation")]
                 if buf.len() > iface.ip_mtu {
                     return self.fragment_ipv4_kept(iface, HardwareAddress::Ethernet(hardware_addr), buf);
@@ -3143,7 +3514,9 @@ impl StackInner {
 
     #[cfg(all(any(feature = "medium-ethernet", feature = "medium-ieee802154"), feature = "ipv6"))]
     fn transmit_ndisc_solicit(&mut self, iface: &mut IfaceState<'_>, target_addr: Ipv6Addr) -> Result<(), Blocked> {
-        let src_addr = iface.get_source_address_ipv6(&target_addr);
+        let Some(src_addr) = iface.get_source_address_ipv6(&target_addr) else {
+            return Ok(());
+        };
         let dst_addr = target_addr.solicited_node();
 
         // Neighbor solicit: NS header (24 bytes) plus the source link-layer
@@ -3251,7 +3624,7 @@ impl StackInner {
             dst
         } else {
             self.routes
-                .lookup(IfaceBinding::Any, &dst)
+                .lookup(&dst, |handle| handle == iface.handle)
                 .map(|route| route.via_router)
                 .unwrap_or(dst)
         };
@@ -3288,21 +3661,33 @@ impl StackInner {
             return Ok(());
         }
 
-        // Only IPv4 is fragmented, so any other packet larger than the MTU is
-        // dropped here, before its neighbor is resolved.
         let oversized = buf.len() > iface.ip_mtu;
-        #[cfg(feature = "ipv4-fragmentation")]
-        let unfragmentable = oversized && ethertype != EthernetProtocol::Ipv4;
-        #[cfg(not(feature = "ipv4-fragmentation"))]
-        let unfragmentable = oversized;
-        if unfragmentable {
-            debug!("packet larger than the MTU, and not fragmentable. Dropping");
-            return Ok(());
+        if oversized {
+            let can_fragment = match ethertype {
+                #[cfg(feature = "ipv4-fragmentation")]
+                EthernetProtocol::Ipv4 => true,
+                #[cfg(feature = "ipv6-fragmentation")]
+                EthernetProtocol::Ipv6 => {
+                    #[cfg(feature = "medium-ieee802154")]
+                    if iface.medium() == Medium::Ieee802154 {
+                        return Ok(());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !can_fragment {
+                return Ok(());
+            }
         }
 
         match iface.medium() {
             #[cfg(feature = "medium-ip")]
             Medium::Ip => {
+                #[cfg(feature = "ipv6-fragmentation")]
+                if oversized && ethertype == EthernetProtocol::Ipv6 {
+                    return self.fragment_ipv6(iface, HardwareAddress::Ip, buf);
+                }
                 #[cfg(feature = "ipv4-fragmentation")]
                 if oversized {
                     return self.fragment_ipv4(iface, HardwareAddress::Ip, buf);
@@ -3313,6 +3698,10 @@ impl StackInner {
             #[cfg(feature = "medium-ethernet")]
             Medium::Ethernet => match self.lookup_hardware_addr(iface, &dst_addr, next_hop) {
                 NeighborLookup::Found(hardware_addr) => {
+                    #[cfg(feature = "ipv6-fragmentation")]
+                    if oversized && ethertype == EthernetProtocol::Ipv6 {
+                        return self.fragment_ipv6(iface, hardware_addr, buf);
+                    }
                     #[cfg(feature = "ipv4-fragmentation")]
                     if oversized {
                         return self.fragment_ipv4(iface, hardware_addr, buf);
@@ -3369,11 +3758,7 @@ impl StackInner {
         mut buf: DriverBuf,
         ethertype: EthernetProtocol,
     ) {
-        buf.push_front(ETHERNET_HEADER_LEN);
-        let mut frame = EthernetFrame::new_unchecked(&mut buf);
-        frame.set_dst_addr(dst_hw);
-        frame.set_src_addr(iface.ethernet_addr());
-        frame.set_ethertype(ethertype);
+        push_ethernet_header(&mut buf, dst_hw, iface.ethernet_addr(), ethertype);
         self.transmit_raw(iface, buf);
     }
 
@@ -3405,6 +3790,20 @@ fn packet_log_layer(medium: Medium) -> crate::packet_log::Layer {
     }
 }
 
+#[cfg(feature = "medium-ethernet")]
+fn push_ethernet_header(
+    buf: &mut DriverBuf,
+    dst_hw: EthernetAddress,
+    src: EthernetAddress,
+    ethertype: EthernetProtocol,
+) {
+    buf.push_front(ETHERNET_HEADER_LEN);
+    let mut frame = EthernetFrame::new_unchecked(buf);
+    frame.set_dst_addr(dst_hw);
+    frame.set_src_addr(src);
+    frame.set_ethertype(ethertype);
+}
+
 /// Prepend an IPv4 header to a fully-built L4 payload.
 ///
 /// The header checksum is only computed if the egress device doesn't do it
@@ -3421,6 +3820,27 @@ pub(crate) fn push_ipv4_header(
 ) {
     let payload_len = buf.len();
     buf.push_front(IPV4_HEADER_LEN);
+    write_ipv4_header(
+        buf,
+        payload_len,
+        src_addr,
+        dst_addr,
+        next_header,
+        hop_limit,
+        checksum_caps,
+    );
+}
+
+#[cfg(feature = "ipv4")]
+fn write_ipv4_header(
+    buf: &mut [u8],
+    payload_len: usize,
+    src_addr: Ipv4Addr,
+    dst_addr: Ipv4Addr,
+    next_header: IpProtocol,
+    hop_limit: u8,
+    checksum_caps: &ChecksumCapabilities,
+) {
     let mut packet = Ipv4Packet::new_unchecked(buf);
     packet.set_version(4);
     packet.set_header_len(IPV4_HEADER_LEN as u8);
@@ -3454,6 +3874,18 @@ pub(crate) fn push_ipv6_header(
 ) {
     let payload_len = buf.len();
     buf.push_front(IPV6_HEADER_LEN);
+    write_ipv6_header(buf, payload_len, src_addr, dst_addr, next_header, hop_limit);
+}
+
+#[cfg(feature = "ipv6")]
+fn write_ipv6_header(
+    buf: &mut [u8],
+    payload_len: usize,
+    src_addr: Ipv6Addr,
+    dst_addr: Ipv6Addr,
+    next_header: IpProtocol,
+    hop_limit: u8,
+) {
     let mut packet = Ipv6Packet::new_unchecked(buf);
     packet.set_version(6);
     packet.set_traffic_class(0);
@@ -3798,6 +4230,8 @@ pub(crate) mod test {
             cidr: IpCidr::new(OUR_LINK_LOCAL.into(), 64),
             origin: AddrOrigin::LinkLocal,
             preferred: Preferred::Always,
+            #[cfg(feature = "ipv6-dad")]
+            state: crate::iface::AddressState::Assigned,
         };
         let (mut stack, _rx, _tx) = test_stack(Medium::Ethernet);
         let handle = IfaceHandle::new(0);
@@ -3967,6 +4401,8 @@ pub(crate) mod test {
             cidr: our_addr,
             origin: AddrOrigin::Slaac,
             preferred: Preferred::Until(now + Duration::from_secs(3600)),
+            #[cfg(feature = "ipv6-dad")]
+            state: crate::iface::AddressState::Assigned,
         }));
         let route = stack.routes().default_ipv6_route().unwrap();
         assert_eq!(route.via_router, IpAddr::V6(router_ll));
@@ -4206,7 +4642,7 @@ pub(crate) mod test {
         assert!(stack.iface(iface).ip_addrs().iter().all(|a| a.is_preferred()));
         assert_eq!(
             stack.ifaces.get(iface.index()).get_source_address_ipv6(&dst),
-            outgoing_addr
+            Some(outgoing_addr)
         );
 
         // The router retires the outgoing prefix: no longer preferred, still valid.
@@ -4233,7 +4669,7 @@ pub(crate) mod test {
         // ...and it is no longer what the stack puts in the source field.
         assert_eq!(
             stack.ifaces.get(iface.index()).get_source_address_ipv6(&dst),
-            incoming_addr
+            Some(incoming_addr)
         );
     }
 
@@ -4295,7 +4731,7 @@ pub(crate) mod test {
         // must not go on to prefer the address that replaced it.
         assert_eq!(
             stack.ifaces.get(iface.index()).get_source_address_ipv6(&outgoing_addr),
-            outgoing_addr,
+            Some(outgoing_addr),
             "rule 3 must not override rule 1"
         );
     }
@@ -4661,6 +5097,102 @@ pub(crate) mod test {
         [&frame[..ETHERNET_HEADER_LEN], &ip[..]].concat()
     }
 
+    #[test]
+    #[cfg(feature = "rdnss")]
+    fn rdnss_refresh_withdraw_and_expire() {
+        let (mut stack, rx, _) = test_stack(Medium::Ethernet);
+        let iface = IfaceHandle::new(0);
+        stack.iface(iface).set_slaac(Some(SlaacConfig::default())).unwrap();
+        let router = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+        let frame = router_advert(
+            OUR_HW,
+            router,
+            Duration::ZERO,
+            REMOTE_V6,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let advertise = |stack: &mut Stack, now, lifetime: u32, servers: &[Ipv6Addr]| {
+            let mut option = vec![25, (1 + servers.len() * 2) as u8, 0, 0];
+            option.extend_from_slice(&lifetime.to_be_bytes());
+            for server in servers {
+                option.extend_from_slice(&server.octets());
+            }
+            rx.borrow_mut().push_back(with_ra_options(&frame, router, &option));
+            stack.poll(Instant::from_secs(now));
+        };
+        advertise(&mut stack, 0, 3, &[router, REMOTE_V6]);
+        assert_eq!(
+            stack.iface(iface).rdnss_servers().collect::<Vec<_>>(),
+            [router, REMOTE_V6]
+        );
+        advertise(&mut stack, 2, 4, &[router]);
+        stack.poll(Instant::from_secs(3));
+        assert_eq!(stack.iface(iface).rdnss_servers().collect::<Vec<_>>(), [router]);
+        advertise(&mut stack, 4, u32::MAX, &[REMOTE_V6]);
+        advertise(&mut stack, 5, 0, &[router]);
+        assert_eq!(stack.iface(iface).rdnss_servers().collect::<Vec<_>>(), [REMOTE_V6]);
+        stack.iface(iface).set_slaac(None).unwrap();
+        assert_eq!(stack.iface(iface).rdnss_servers().count(), 0);
+    }
+
+    #[cfg(all(feature = "rdnss", feature = "dns", feature = "alloc"))]
+    #[test]
+    fn rdnss_client_stays_on_the_advertising_link() {
+        use crate::dns::{DnsClient, GetQueryResultError};
+        use crate::wire::dns::Type;
+        let mut stack = Stack::new(crate::buffers::test_pool(), 11);
+        let links = [0, 1].map(|_| {
+            let dev = TestDevice::new(Medium::Ethernet);
+            let iface = dev.clone().install(&mut stack, HardwareAddress::Ethernet(OUR_HW));
+            stack.iface(iface).set_slaac(Some(SlaacConfig::default())).unwrap();
+            (dev, iface)
+        });
+        let router = LINK_LOCAL_REMOTE_V6;
+        let frame = router_advert(
+            OTHER_HW,
+            router,
+            Duration::ZERO,
+            REMOTE_V6,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let mut option = [0; 24];
+        option[..2].copy_from_slice(&[25, 3]);
+        option[4..8].copy_from_slice(&600u32.to_be_bytes());
+        option[8..].copy_from_slice(&router.octets());
+        for (dev, _) in &links {
+            dev.rx.borrow_mut().push_back(with_ra_options(&frame, router, &option));
+        }
+        stack.poll(Instant::ZERO);
+        for (dev, iface) in &links {
+            assert_eq!(stack.iface(*iface).rdnss_servers().collect::<Vec<_>>(), [router]);
+            dev.tx.borrow_mut().clear();
+        }
+        let (dev, iface) = &links[1];
+        let mut dns = DnsClient::new_rdnss(&mut stack, *iface).unwrap();
+        let query = dns.start_query(&mut stack, "example.com", Type::Aaaa).unwrap();
+        let _ = dns.poll(&mut stack, Instant::ZERO);
+        let frames = dev.tx.borrow();
+        assert_eq!(frames.len(), 1);
+        let mut bytes = frames[0][ETHERNET_HEADER_LEN..].to_vec();
+        let mut ip = Ipv6Packet::new_checked(&mut bytes).unwrap();
+        assert_eq!(ip.dst_addr(), router);
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        assert_eq!(UdpPacket::new_checked(ip.payload_mut()).unwrap().dst_port(), 53);
+        assert!(links[0].0.tx.borrow().is_empty());
+        drop(frames);
+        stack.remove_iface(*iface);
+        let replacement = TestDevice::new(Medium::Ethernet);
+        let new_iface = replacement
+            .clone()
+            .install(&mut stack, HardwareAddress::Ethernet(OUR_HW));
+        assert_eq!(new_iface, *iface);
+        let _ = dns.poll(&mut stack, Instant::from_secs(1));
+        assert_eq!(dns.get_query_result(query), Err(GetQueryResultError::Failed));
+        assert!(replacement.tx.borrow().is_empty());
+    }
+
     /// RFC 4861 §6.1.2: options an advertisement does not use are ignored,
     /// whatever their contents, and so is a prefix information option too short
     /// to hold a prefix. Only broken option framing discards the advertisement.
@@ -4844,6 +5376,95 @@ pub(crate) mod test {
     const REMOTE_V4_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
     const LINK_LOCAL_V6: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     const LINK_LOCAL_REMOTE_V6: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+
+    #[test]
+    fn route_skips_down_links_before_longest_prefix_selection() {
+        let mut stack = Stack::new(crate::buffers::test_pool(), 0);
+        let primary = TestDevice::new(Medium::Ip);
+        let backup = TestDevice::new(Medium::Ip);
+        let first = primary.clone().install(&mut stack, HardwareAddress::Ip);
+        let second = backup.install(&mut stack, HardwareAddress::Ip);
+        for (handle, addr) in [(first, OUR_V4), (second, OUR_V4_B)] {
+            stack.iface(handle).add_ip_addr(IpCidr::new(addr.into(), 24)).unwrap();
+        }
+        let remote: IpAddr = Ipv4Addr::new(192, 0, 2, 7).into();
+        stack.routes_mut().add_default_ipv4_route(REMOTE_V4_B, second).unwrap();
+        let mut route = crate::route::Route::new_ipv4_gateway(REMOTE_V4, first);
+        route.cidr = IpCidr::new(remote, 32);
+        stack.routes_mut().add(route).unwrap();
+        for (state, expected) in [
+            (crate::driver::LinkState::Up, first),
+            (crate::driver::LinkState::Down, second),
+            (crate::driver::LinkState::Up, first),
+        ] {
+            primary.link.set(state);
+            stack.poll(Instant::ZERO);
+            for dst in [remote, REMOTE_V4.into(), Ipv4Addr::BROADCAST.into()] {
+                assert_eq!(
+                    stack.tx_context().route(IfaceBinding::Any, &dst).unwrap().iface,
+                    expected
+                );
+            }
+            #[cfg(feature = "iface-bind")]
+            assert_eq!(
+                stack.tx_context().route(IfaceBinding::Iface(first), &remote).is_some(),
+                state == crate::driver::LinkState::Up
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "any-ip")]
+    fn any_ip_udp_preserves_the_destination_as_reply_source() {
+        let (mut stack, rx, tx) = test_stack(Medium::Ip);
+        let iface = IfaceHandle::new(0);
+        let socket = stack.add_udp_socket().unwrap();
+        stack
+            .udp_socket(socket)
+            .bind(1234, ListenSocketAddr::UNSPECIFIED)
+            .unwrap();
+        let v4 = Ipv4Addr::new(203, 0, 113, 9);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+        for (target, peer, mut route) in [
+            (
+                IpAddr::V4(v4),
+                IpAddr::V4(REMOTE_V4),
+                crate::route::Route::new_ipv4_gateway(OUR_V4, iface),
+            ),
+            (
+                IpAddr::V6(v6),
+                IpAddr::V6(REMOTE_V6),
+                crate::route::Route::new_ipv6_gateway(OUR_V6, iface),
+            ),
+        ] {
+            let udp = udp_datagram(peer, 9876, target, 1234, b"request");
+            let packet = match target {
+                IpAddr::V4(_) => ipv4_packet(REMOTE_V4, v4, IpProtocol::Udp, &udp),
+                IpAddr::V6(_) => ipv6_packet(REMOTE_V6, v6, IpProtocol::Udp, &udp),
+            };
+            route.cidr = IpCidr::new(target, if target.version() == IpVersion::V4 { 32 } else { 128 });
+            stack.iface(iface).set_any_ip(true);
+            inject(&mut stack, &rx, packet.clone());
+            assert!(!stack.udp_socket(socket).can_recv());
+            stack.routes_mut().add(route).unwrap();
+            stack.iface(iface).set_any_ip(false);
+            inject(&mut stack, &rx, packet.clone());
+            assert!(!stack.udp_socket(socket).can_recv());
+            stack.iface(iface).set_any_ip(true);
+            inject(&mut stack, &rx, packet);
+            let received = stack.udp_socket(socket).recv().unwrap();
+            assert_eq!(received.payload(), b"request");
+            let meta = received.meta();
+            assert_eq!(meta.local_addr, Some(target));
+            stack.udp_socket(socket).send_slice(b"reply", meta).unwrap();
+            let mut reply = tx.borrow_mut().pop().unwrap();
+            let src: IpAddr = match target {
+                IpAddr::V4(_) => Ipv4Packet::new_checked(&mut reply).unwrap().src_addr().into(),
+                IpAddr::V6(_) => Ipv6Packet::new_checked(&mut reply).unwrap().src_addr().into(),
+            };
+            assert_eq!(src, target);
+        }
+    }
 
     /// Replies are routed like any other egress: a packet whose sender is on-link
     /// for another interface gets its reply out of that interface, not the one it
@@ -5539,10 +6160,10 @@ pub(crate) mod test {
         let dst = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
         let expired = Instant::from_secs(1);
         assert_eq!(stack.poll(Instant::ZERO), expired);
-        assert!(stack.routes().lookup(IfaceBinding::Any, &dst).is_some());
+        assert!(stack.routes().lookup(&dst, |_| true).is_some());
 
         stack.poll(expired);
-        assert!(stack.routes().lookup(IfaceBinding::Any, &dst).is_none());
+        assert!(stack.routes().lookup(&dst, |_| true).is_none());
         assert!(stack.routes().is_empty());
     }
 
@@ -6719,6 +7340,79 @@ pub(crate) mod test {
         frame
     }
 
+    #[cfg(feature = "ipv6-dad")]
+    #[test]
+    fn dad_waits_for_transmit_and_ignores_its_reflected_probe() {
+        let (mut stack, rx, tx, room) = test_stack_with_room(Medium::Ethernet);
+        let iface = IfaceHandle::new(0);
+        stack.iface(iface).remove_ip_addr(OUR_LINK_LOCAL);
+        stack.iface(iface).set_dad_enabled(true);
+        assert!(!stack.iface(iface).has_ip_addr(OUR_V6));
+        assert!(stack.iface(iface).has_ip_addr(OUR_V4));
+        room.set(Some(0));
+        stack.poll(Instant::ZERO);
+        stack.poll(Instant::from_secs(10));
+        assert!(!stack.iface(iface).has_ip_addr(OUR_V6));
+        room.set(None);
+        tx.borrow_mut().clear();
+        stack.poll(Instant::from_secs(11));
+        let probe = tx
+            .borrow()
+            .iter()
+            .find(|f| f.get(ETHERNET_HEADER_LEN + IPV6_HEADER_LEN) == Some(&135))
+            .expect("DAD probe")
+            .clone();
+        let mut bytes = probe[ETHERNET_HEADER_LEN..].to_vec();
+        let mut ip = Ipv6Packet::new_checked(&mut bytes).unwrap();
+        assert_eq!(ip.src_addr(), Ipv6Addr::UNSPECIFIED);
+        assert_eq!(ip.hop_limit(), 255);
+        assert_eq!(ip.dst_addr(), OUR_V6.solicited_node());
+        let ns = Icmpv6Packet::new_checked(ip.payload_mut()).unwrap();
+        assert!(ns.verify_checksum(&Ipv6Addr::UNSPECIFIED, &OUR_V6.solicited_node()));
+        assert_eq!(ns.payload()[..2], [14, 1]);
+        assert_eq!(ns.target_addr(), OUR_V6);
+        rx.borrow_mut().push_back(probe);
+        stack.poll(Instant::from_millis(11999));
+        assert!(!stack.iface(iface).has_ip_addr(OUR_V6));
+        stack.poll(Instant::from_secs(12));
+        assert!(stack.iface(iface).has_ip_addr(OUR_V6));
+    }
+
+    #[cfg(feature = "ipv6-dad")]
+    #[test]
+    fn dad_rejects_a_competing_probe_and_defends_an_assigned_address() {
+        let (mut stack, rx, tx) = test_stack(Medium::Ethernet);
+        let iface = IfaceHandle::new(0);
+        let peer = EthernetAddress([2, 0, 0, 0, 0, 2]);
+        let probe = neighbor_solicit_with_options(peer, Ipv6Addr::UNSPECIFIED, OUR_V6.solicited_node(), OUR_V6, &[]);
+        inject(&mut stack, &rx, probe.clone());
+        let mut bytes = tx.borrow().last().unwrap()[ETHERNET_HEADER_LEN..].to_vec();
+        let mut ip = Ipv6Packet::new_checked(&mut bytes).unwrap();
+        assert_eq!(ip.dst_addr(), IPV6_LINK_LOCAL_ALL_NODES);
+        let na = Icmpv6Packet::new_checked(ip.payload_mut()).unwrap();
+        assert_eq!(na.msg_type(), Icmpv6Message::NeighborAdvert);
+        assert!(!na.neighbor_flags().contains(NdiscNeighborFlags::SOLICITED));
+        assert!(na.verify_checksum(&OUR_V6, &IPV6_LINK_LOCAL_ALL_NODES));
+
+        stack.iface(iface).set_dad_enabled(true);
+        let invalid = neighbor_solicit(peer, Ipv6Addr::UNSPECIFIED, OUR_V6.solicited_node(), OUR_V6);
+        inject(&mut stack, &rx, invalid);
+        let state = |stack: &mut Stack| {
+            stack
+                .iface(iface)
+                .ip_addrs()
+                .iter()
+                .find(|a| a.cidr.address() == IpAddr::V6(OUR_V6))
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(&mut stack), crate::iface::AddressState::Tentative);
+        inject(&mut stack, &rx, probe);
+        assert_eq!(state(&mut stack), crate::iface::AddressState::Duplicate);
+        stack.poll(Instant::from_secs(20));
+        assert!(!stack.iface(iface).has_ip_addr(OUR_V6));
+    }
+
     /// A neighbor solicitation is answered whether its destination is the target's
     /// solicited-node multicast address (address resolution) or one of our unicast
     /// addresses (a NUD probe), RFC 4861 §7.2.3.
@@ -7188,6 +7882,77 @@ pub(crate) mod test {
         assert!(!stack.udp_socket(udp).can_recv());
     }
 
+    /// Exercise the raw TX and UDP RX entry points. Hop-by-hop options are
+    /// repeated on every fragment; final-destination options appear only once.
+    #[cfg(all(feature = "ipv6-fragmentation", feature = "ipv6-reassembly"))]
+    #[test]
+    fn ipv6_fragments_deliver_an_out_of_order_datagram() {
+        let (mut stack, rx, tx, _) = test_stack_with_mtu(Medium::Ip, 576);
+        let udp = stack.add_udp_socket().unwrap();
+        stack.udp_socket(udp).bind(5555, ListenSocketAddr::UNSPECIFIED).unwrap();
+        let raw = stack.add_raw_socket().unwrap();
+        stack
+            .raw_socket(raw)
+            .bind(RawMode::Ip {
+                version: Some(IpVersion::V6),
+                protocol: None,
+            })
+            .unwrap();
+        let payload: Vec<u8> = (0..1400).map(|i| i as u8).collect();
+        let datagram = udp_datagram(REMOTE_V6.into(), 1000, OUR_V6.into(), 5555, &payload);
+        let mut body = vec![
+            IpProtocol::Ipv6Opts.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            IpProtocol::Udp.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        body.extend_from_slice(&datagram);
+        let packet = ipv6_packet(OUR_V6, REMOTE_V6, IpProtocol::HopByHop, &body);
+        stack.raw_socket(raw).send_slice(&packet).unwrap();
+        let mut frames = tx.borrow().clone();
+        assert_eq!(frames.len(), 3);
+        for f in &mut frames {
+            assert!(f.len() <= 576);
+            assert_eq!(
+                (f[6], f[40], f[48]),
+                (IpProtocol::HopByHop.0, IpProtocol::Ipv6Frag.0, IpProtocol::Ipv6Opts.0)
+            );
+            let mut ip = Ipv6Packet::new_checked(f).unwrap();
+            ip.set_src_addr(REMOTE_V6);
+            ip.set_dst_addr(OUR_V6);
+        }
+        for f in frames.iter().rev() {
+            assert!(!stack.udp_socket(udp).can_recv());
+            inject(&mut stack, &rx, f.clone());
+        }
+        assert_eq!(stack.udp_socket(udp).recv().unwrap().payload(), payload.as_slice());
+        // An overlapping fragment invalidates the whole datagram until timeout.
+        for f in [&frames[0], &frames[0], &frames[1], &frames[2], &frames[0]] {
+            inject(&mut stack, &rx, f.clone());
+        }
+        assert!(!stack.udp_socket(udp).can_recv());
+        // An atomic fragment with the same ID bypasses the poisoned queue.
+        let mut atomic = frames[0][..56].to_vec();
+        atomic[50..52].fill(0);
+        atomic.extend_from_slice(&body[8..]);
+        let len = atomic.len() - IPV6_HEADER_LEN;
+        atomic[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+        inject(&mut stack, &rx, atomic);
+        assert_eq!(stack.udp_socket(udp).recv().unwrap().payload(), payload.as_slice());
+    }
+
     /// Fragments of a packet that never completes are dropped when the reassembly
     /// timeout expires, and `poll` asks to be called then.
     #[test]
@@ -7574,6 +8339,8 @@ pub(crate) mod test {
                 timestamp: None,
                 payload: &[],
                 payload2: &[],
+                #[cfg(feature = "tcp-sack")]
+                received_sack: &[],
             };
             let mut bytes = vec![0; repr.buffer_len()];
             let mut packet = TcpPacket::new_unchecked(&mut bytes[..]);
@@ -8350,7 +9117,7 @@ pub(crate) mod test {
             ])
             .unwrap();
         let iface = stack.ifaces.get(0);
-        let pick = |dst: Ipv6Addr| iface.get_source_address_ipv6(&dst);
+        let pick = |dst: Ipv6Addr| iface.get_source_address_ipv6(&dst).unwrap();
         assert_eq!(pick(Ipv6Addr::LOCALHOST), Ipv6Addr::LOCALHOST);
         assert_eq!(pick(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x42)), ll);
         assert_eq!(pick(Ipv6Addr::new(0xfd00, 0, 0, 0x201, 1, 1, 1, 1)), ula_0);
@@ -8364,7 +9131,7 @@ pub(crate) mod test {
         // Only a link-local address: it serves every destination.
         stack.iface(handle).set_ip_addrs([IpCidr::new(ll.into(), 64)]).unwrap();
         let iface = stack.ifaces.get(0);
-        let pick = |dst: Ipv6Addr| iface.get_source_address_ipv6(&dst);
+        let pick = |dst: Ipv6Addr| iface.get_source_address_ipv6(&dst).unwrap();
         assert_eq!(pick(Ipv6Addr::LOCALHOST), Ipv6Addr::LOCALHOST);
         for dst in [
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x42),
@@ -8378,7 +9145,7 @@ pub(crate) mod test {
             assert_eq!(pick(dst), ll, "{dst}");
         }
 
-        // No addresses: the loopback address is the only candidate.
+        // Only loopback destinations can use loopback as a source.
         stack.iface(handle).set_ip_addrs(Vec::<IpCidr>::new()).unwrap();
         let iface = stack.ifaces.get(0);
         let pick = |dst: Ipv6Addr| iface.get_source_address_ipv6(&dst);
@@ -8389,8 +9156,89 @@ pub(crate) mod test {
             IPV6_LINK_LOCAL_ALL_NODES,
             Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 2),
         ] {
-            assert_eq!(pick(dst), Ipv6Addr::LOCALHOST, "{dst}");
+            assert_eq!(pick(dst), dst.is_loopback().then_some(Ipv6Addr::LOCALHOST), "{dst}");
         }
+    }
+
+    #[cfg(feature = "ipv6-reassembly")]
+    #[test]
+    fn ipv6_fragment_errors_quote_the_original_fragment() {
+        let (mut stack, rx, tx) = test_stack(Medium::Ip);
+        let fragment = |next: IpProtocol, bits: u16, id: u32, data: &[u8]| {
+            let mut bytes = vec![next.0, 0];
+            bytes.extend_from_slice(&bits.to_be_bytes());
+            bytes.extend_from_slice(&id.to_be_bytes());
+            bytes.extend_from_slice(data);
+            ipv6_packet(REMOTE_V6, OUR_V6, IpProtocol::Ipv6Frag, &bytes)
+        };
+        stack.set_reassembly_timeout(Duration::from_secs(120));
+        // The original header and payload must survive later, noncontiguous data.
+        let first = fragment(IpProtocol::Udp, 1, 123, &[0x56; 24]);
+        rx.borrow_mut().push_back(first.clone());
+        rx.borrow_mut()
+            .push_back(fragment(IpProtocol::Udp, 64, 123, &[0xab; 12]));
+        stack.poll(Instant::ZERO);
+        assert!(tx.borrow().is_empty());
+        stack.poll(Instant::from_secs(60));
+        assert_eq!(tx.borrow().len(), 1);
+        assert_eq!(
+            parse_icmpv6_reply(&tx.borrow()[0], OUR_V6, REMOTE_V6),
+            (
+                Icmpv6Message::TimeExceeded,
+                Icmpv6TimeExceeded::FragReassemExceeded.into(),
+                0,
+                first
+            )
+        );
+        tx.borrow_mut().clear();
+        let short = fragment(IpProtocol::Tcp, 1, 124, &[0; 8]);
+        rx.borrow_mut().push_back(short.clone());
+        stack.poll(Instant::from_secs(61));
+        assert_eq!(
+            parse_icmpv6_reply(&tx.borrow()[0], OUR_V6, REMOTE_V6),
+            (
+                Icmpv6Message::ParamProblem,
+                Icmpv6ParamProblem::IncompleteHeaderChain.into(),
+                0,
+                short
+            )
+        );
+        tx.borrow_mut().clear();
+        // An ICMP error and a non-initial fragment never provoke a timeout reply.
+        rx.borrow_mut()
+            .push_back(fragment(IpProtocol::Icmpv6, 1, 125, &[1; 16]));
+        rx.borrow_mut().push_back(fragment(IpProtocol::Udp, 16, 126, &[0; 8]));
+        stack.poll(Instant::from_secs(62));
+        stack.poll(Instant::from_secs(122));
+        assert!(tx.borrow().is_empty());
+    }
+
+    #[cfg(all(feature = "ipv6-fragmentation", feature = "ipv6-reassembly"))]
+    #[test]
+    fn ipv6_fragment_checksums_are_computed_before_fragmentation() {
+        let mut caps = ChecksumCapabilities::default();
+        caps.udp.rx = true;
+        caps.udp.tx = true;
+        let (mut stack, rx, tx, _) = test_stack_inner(Medium::Ip, 576, caps);
+        let udp = stack.add_udp_socket().unwrap();
+        stack.udp_socket(udp).bind(5555, ListenSocketAddr::UNSPECIFIED).unwrap();
+        let payload = [0xa5; 1300];
+        stack.udp_socket(udp).send_slice(&payload, (REMOTE_V6, 5555)).unwrap();
+        let mut frames = tx.borrow().clone();
+        assert_eq!(frames.len(), 3);
+        // Swap the IPv6 endpoints: the pseudo-header checksum is unchanged.
+        for frame in &mut frames {
+            let mut packet = Ipv6Packet::new_checked(frame).unwrap();
+            packet.set_src_addr(REMOTE_V6);
+            packet.set_dst_addr(OUR_V6);
+            rx.borrow_mut().push_back(frame.clone());
+        }
+        stack.poll(Instant::ZERO);
+        assert_eq!(stack.udp_socket(udp).recv().unwrap().payload(), &payload);
+        *frames[1].last_mut().unwrap() ^= 1;
+        rx.borrow_mut().extend(frames);
+        stack.poll(Instant::from_secs(1));
+        assert!(!stack.udp_socket(udp).can_recv());
     }
 
     /// An IPv6 packet with a multicast source is dropped without a word.

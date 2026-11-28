@@ -592,42 +592,64 @@ pub mod checksum {
 
     /// Compute an RFC 1071 compliant checksum (without the final complement).
     #[inline(never)]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     pub fn data(data: &[u8]) -> u16 {
-        u16::to_be(propagate_carries(sum(data)))
+        let mut total = 0;
+        // Eight independent sums let the compiler widen and add a vector of
+        // native 16-bit words at a time. Bound the subtotal before folding.
+        for group in data.chunks(65536) {
+            let (blocks, tail) = group.as_chunks::<16>();
+            let mut lanes = [0u32; 8];
+            for block in blocks {
+                for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+                    *lane += u32::from(u16::from_ne_bytes(*word));
+                }
+            }
+            total = propagate_carries(u32::from(total) + lanes.into_iter().sum::<u32>() + sum(tail));
+        }
+        u16::to_be(total)
+    }
+
+    /// Compute an RFC 1071 compliant checksum (without the final complement).
+    #[inline(never)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    pub fn data(data: &[u8]) -> u16 {
+        // RFC 1071 section 2(C). Add unaligned native words with end-around carry, then fold once.
+        #[cfg(target_pointer_width = "64")]
+        type Word = u128;
+        #[cfg(not(target_pointer_width = "64"))]
+        type Word = u32;
+        let (words, tail) = data.as_chunks::<{ size_of::<Word>() }>();
+        let mut last = [0; size_of::<Word>()];
+        last[..tail.len()].copy_from_slice(tail);
+        let mut acc = Word::from_ne_bytes(last);
+        for word in words {
+            let (value, carry) = acc.overflowing_add(Word::from_ne_bytes(*word));
+            acc = value + Word::from(carry);
+        }
+        #[cfg(target_pointer_width = "64")]
+        let acc = {
+            let (value, carry) = (acc as u64).overflowing_add((acc >> 64) as u64);
+            let acc = value + u64::from(carry);
+            let (value, carry) = (acc as u32).overflowing_add((acc >> 32) as u32);
+            value + u32::from(carry)
+        };
+        u16::to_be(propagate_carries(acc))
     }
 
     /// Sum the 16-bit words of `data` in native-endian, without folding the carries.
     #[inline(always)]
     fn sum(data: &[u8]) -> u32 {
-        // We calculate the sum in native-endian before converting to big-endian at the end
-        // see RFC 1071 section 2.(B) for details
-        let mut accum: u32 = 0;
-
-        // We manually unroll this hot loop.
-        // When optimizing for size (as is common for microcontrollers) the compiler will not unroll
-        // this. Manually unrolling allows us to do more work per loop tax (compare and branch).
-        // It does not seem to affect the auto-vectorization on bigger machines.
-        let (chunks, mut rem) = data.as_chunks::<4>();
-        for chunk in chunks {
-            let val_0 = u16::from_ne_bytes(chunk[..2].try_into().unwrap());
-            let val_1 = u16::from_ne_bytes(chunk[2..4].try_into().unwrap());
-            accum += val_0 as u32;
-            accum += val_1 as u32;
+        // Pseudo-header fields and the trailing bytes of a vector both fit in a u32.
+        let (words, tail) = data.as_chunks::<2>();
+        let mut acc = 0;
+        for word in words {
+            acc += u32::from(u16::from_ne_bytes(*word));
         }
-
-        // Handle 2 bytes of tail, if present.
-        if rem.len() >= 2 {
-            let val = u16::from_ne_bytes(rem[..2].try_into().unwrap());
-            accum += val as u32;
-            rem = &rem[2..];
+        if let [byte] = tail {
+            acc += u32::from(u16::from_ne_bytes([*byte, 0]));
         }
-
-        // Add the last remaining odd byte, if any.
-        if let Some(&value) = rem.first() {
-            accum += u16::from_ne_bytes([value, 0]) as u32;
-        }
-
-        accum
+        acc
     }
 
     /// Combine several RFC 1071 compliant checksums.

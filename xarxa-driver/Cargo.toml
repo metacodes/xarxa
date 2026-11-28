@@ -30,6 +30,11 @@ defmt = ["dep:defmt"]
 ## Enable the async parts of the driver API: `Driver::register_waker`.
 async = []
 
+## Transmit a TCP superpacket as multiple wire-sized segments.
+tcp-segmentation-offload = []
+## Send one frame from a header and borrowed payload slices.
+tx-scatter-gather = []
+
 #! ### Packet metadata
 ## Enable the `PacketMeta::id` field: an opaque number that travels with a packet
 ## through the whole stack.

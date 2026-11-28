@@ -29,12 +29,12 @@ use crate::stack::{IfaceBinding, Stack, TxContext};
 use crate::waker::WakerRegistration;
 #[cfg(all(feature = "raw-ip", feature = "ipv4"))]
 use crate::wire::Ipv4Packet;
-#[cfg(all(feature = "raw-ip", feature = "ipv6"))]
-use crate::wire::Ipv6Packet;
 #[cfg(feature = "raw-ethernet")]
 use crate::wire::{EthernetFrame, EthernetProtocol};
 #[cfg(feature = "raw-ip")]
 use crate::wire::{IpAddr, IpProtocol, IpVersion};
+#[cfg(all(feature = "raw-ip", feature = "ipv6"))]
+use crate::wire::{Ipv6ExtHeader, Ipv6Packet};
 
 define_handle! {
     /// A handle to a raw socket added to a [`Stack`].
@@ -45,7 +45,7 @@ define_handle! {
 
 /// The mode of a raw socket, set by [`RawSocket::bind`].
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RawMode {
     /// Send and receive whole Ethernet frames. Feature `raw-ethernet`.
     ///
@@ -191,6 +191,14 @@ pub(crate) struct RawSocketState {
     pub(crate) tx_wait: TxWait,
 }
 
+#[cfg(feature = "socket-hashmap")]
+impl crate::storage::socket_index::Indexed for RawSocketState {
+    type Key = (Option<IfaceHandle>, RawMode);
+    fn key(&self) -> Option<Self::Key> {
+        self.mode.map(|mode| (self.binding.iface(), mode))
+    }
+}
+
 impl RawSocketState {
     /// Create an unbound raw socket.
     pub(crate) fn new() -> RawSocketState {
@@ -236,10 +244,9 @@ fn copy_packet(buffers: &Buffers, buf: &DriverBuf) -> Option<Buf> {
     Some(copy)
 }
 
-/// Parse the destination address and protocol out of an outgoing IP packet,
-/// verifying that the IP header is well-formed. Returns `None` if it is not.
+/// Read the destination of an outgoing packet matching the socket's protocol.
 #[cfg(feature = "raw-ip")]
-fn parse_ip_headers(buf: &mut [u8]) -> Option<(IpAddr, IpProtocol)> {
+fn parse_ip_headers(buf: &mut [u8], protocol: Option<IpProtocol>) -> Option<IpAddr> {
     if buf.is_empty() {
         return None;
     }
@@ -247,12 +254,32 @@ fn parse_ip_headers(buf: &mut [u8]) -> Option<(IpAddr, IpProtocol)> {
         #[cfg(feature = "ipv4")]
         IpVersion::V4 => {
             let packet = Ipv4Packet::new_checked(buf).ok()?;
-            Some((packet.dst_addr().into(), packet.next_header()))
+            protocol
+                .is_none_or(|p| p == packet.next_header())
+                .then(|| packet.dst_addr().into())
         }
         #[cfg(feature = "ipv6")]
         IpVersion::V6 => {
             let packet = Ipv6Packet::new_checked(buf).ok()?;
-            Some((packet.dst_addr().into(), packet.next_header()))
+            if let Some(wanted) = protocol {
+                // A raw socket can receive a transport protocol behind IPv6
+                // extension headers. Accept the same packet on send. A filter
+                // on the extension header itself still matches directly.
+                let mut next = packet.next_header();
+                let mut data = packet.payload();
+                while next != wanted {
+                    if !matches!(
+                        next,
+                        IpProtocol::HopByHop | IpProtocol::Ipv6Route | IpProtocol::Ipv6Opts
+                    ) {
+                        return None;
+                    }
+                    let ext = Ipv6ExtHeader::new_checked(data).ok()?;
+                    next = ext.next_header();
+                    data = &data[ext.header_len()..];
+                }
+            }
+            Some(packet.dst_addr().into())
         }
     }
 }
@@ -263,6 +290,8 @@ fn parse_ip_headers(buf: &mut [u8]) -> Option<(IpAddr, IpProtocol)> {
 /// [`Stack::raw_socket`]: crate::Stack::raw_socket
 pub struct RawSocket<'a, 'd> {
     pub(crate) state: &'a mut RawSocketState,
+    #[cfg(feature = "socket-hashmap")]
+    pub(crate) entry: crate::storage::socket_index::IndexEntry<'a, (Option<IfaceHandle>, RawMode)>,
     pub(crate) tx: TxContext<'a, 'd>,
 }
 
@@ -327,6 +356,8 @@ impl RawSocket<'_, '_> {
             return Err(BindError::InvalidMedium);
         }
         self.state.mode = Some(mode);
+        #[cfg(feature = "socket-hashmap")]
+        self.entry.set(Some((self.state.binding.iface(), mode)));
         // Sends are possible now, and receives can start failing differently.
         #[cfg(feature = "async")]
         {
@@ -338,6 +369,8 @@ impl RawSocket<'_, '_> {
 
     /// Close the socket, unbinding it and dropping any queued packets.
     pub fn close(&mut self) {
+        #[cfg(feature = "socket-hashmap")]
+        self.entry.set(None);
         self.state.mode = None;
         self.state.rx_queue.clear();
         // Wake the tasks waiting, so they can notice the socket is closed.
@@ -719,10 +752,10 @@ impl RawSocket<'_, '_> {
             }
             #[cfg(feature = "raw-ip")]
             RawMode::Ip { version, protocol } => {
-                let Some((dst_addr, next_header)) = parse_ip_headers(&mut buf) else {
+                let Some(dst_addr) = parse_ip_headers(&mut buf, protocol) else {
                     return Err((SendError::Malformed, buf));
                 };
-                if version.is_some_and(|v| v != dst_addr.version()) || protocol.is_some_and(|p| p != next_header) {
+                if version.is_some_and(|v| v != dst_addr.version()) {
                     return Err((SendError::Malformed, buf));
                 }
                 // The unspecified address is never a destination (RFC 1122
@@ -786,7 +819,18 @@ impl Stack<'_> {
         stack_wants: bool,
         buf: DriverBuf,
     ) -> Option<DriverBuf> {
-        for (_, socket) in self.sockets.raw.iter_mut() {
+        #[cfg(feature = "socket-hashmap")]
+        let selected = self.sockets.raw.best(
+            crate::storage::socket_index::bindings(iface).flat_map(|binding| {
+                [Some(ethertype), None].map(|ethertype| (binding, RawMode::Ethernet { ethertype }))
+            }),
+            |_| Some(0),
+        );
+        #[cfg(feature = "socket-hashmap")]
+        let sockets = selected.map(|i| self.sockets.raw.get_mut(i)).into_iter();
+        #[cfg(not(feature = "socket-hashmap"))]
+        let sockets = self.sockets.raw.iter_mut().map(|(_, s)| s);
+        for socket in sockets {
             let Some(RawMode::Ethernet {
                 ethertype: bound_ethertype,
             }) = socket.mode
@@ -840,7 +884,20 @@ impl Stack<'_> {
         stack_wants: bool,
         buf: DriverBuf,
     ) -> Option<(DriverBuf, bool)> {
-        for (_, socket) in self.sockets.raw.iter_mut() {
+        #[cfg(feature = "socket-hashmap")]
+        let selected = self.sockets.raw.best(
+            crate::storage::socket_index::bindings(iface).flat_map(|binding| {
+                [Some(version), None].into_iter().flat_map(move |version| {
+                    [Some(protocol), None].map(move |protocol| (binding, RawMode::Ip { version, protocol }))
+                })
+            }),
+            |_| Some(0),
+        );
+        #[cfg(feature = "socket-hashmap")]
+        let sockets = selected.map(|i| self.sockets.raw.get_mut(i)).into_iter();
+        #[cfg(not(feature = "socket-hashmap"))]
+        let sockets = self.sockets.raw.iter_mut().map(|(_, s)| s);
+        for socket in sockets {
             let Some(RawMode::Ip {
                 version: bound_version,
                 protocol: bound_protocol,

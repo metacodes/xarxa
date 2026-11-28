@@ -17,6 +17,8 @@ The design goals are the following, in order of decreasing priority:
 - High performance
 - Scales up to larger systems with faster links, more sockets, larger buffers.
 
+The protocol stack and wire parsers use safe Rust. The crate denies `unsafe_code` by default. The buffer and fixed-slot storage implementations and the host OS drivers contain the low-level exceptions.
+
 ## _xarxa_ vs _smoltcp_
 
 _xarxa_ is a rewrite/refactor of _smoltcp_ aiming to address some design shortcomings that I felt were holding _smoltcp_ back. (where "I" is Dario Nieuwenhuis ([@dirbaio](https://github.com/Dirbaio)), _smoltcp_ maintainer since 2020 until starting this project). 
@@ -58,14 +60,20 @@ _xarxa_ makes the core work with the packet bytes directly instead. Why?
 - Smaller code size, for the same reason.
 - Allows for actually-raw raw sockets. _smoltcp_ raw sockets [drop fields from the IP header](https://github.com/smoltcp-rs/smoltcp/issues/1095) because packets get deserialized and reserialized. The repr structs are intentionally incomplete, they don't contain fields that the stack doesn't look at. Adding them would hurt code size and perf. I've attempted refactors to avoid this reserialization in the past but they ended up too invasive and ugly since you basically need to add a way to thread raw bytes through the whole stack.
 
+The TCP socket reads the fields it needs into its internal segment representation. Raw sockets receive the original IP header, options and payload. When the stack also consumes the protocol, the raw socket receives its own copy. For a protocol handled by the application alone, the same pool buffer can pass from the receiving driver through the raw socket to another interface. [IPv4 and IPv6 forwarding tests](tests/raw_buffer.rs)
+
 ## Benchmarks
 
-_xarxa_ is faster and smaller than smoltcp and lwIP.
+The local benchmarks use the upstream application's TCP and UDP workloads on Linux TAP and the upstream feature ladder for STM32F429 firmware. This tree produced the smallest firmware at all four common feature levels. The full image occupies 57,080 bytes of flash with Xarxa, 71,996 with smoltcp and 58,624 with lwIP. Static RAM depends on the configured packet pool and socket counts. [Measurements, binary sizes and reproduction](benchmarks/README.md)
 
-![throughput](https://raw.githubusercontent.com/embassy-rs/xarxa-bench/refs/heads/main/bench-throughput.svg)
-![codesize](https://raw.githubusercontent.com/embassy-rs/xarxa-bench/refs/heads/main/bench-codesize.svg)
+With one Linux TAP workload at a time, Xarxa led both peers on TCP receive and UDP transmit for IPv4 and IPv6 in all seven rounds. TCP receive reached 9.01 and 8.98 Gbit/s, and UDP transmit reached 9.34 and 9.12 Gbit/s. On ordinary TCP transmit the medians were 0.044% and 0.103% below lwIP. All three stacks delivered every datagram in the fixed-count, 100 Mbit/s UDP receive test. [Single-workload measurements](benchmarks/results/throughput-isolated.jsonl) · [Fixed-count delivery](benchmarks/results/delivery.jsonl)
 
-Benchmark source code is available [here](https://github.com/embassy-rs/xarxa-bench).
+Under concurrent Linux TAP workloads, Xarxa had the highest UDP transmit median in both IP families with both ingress policies. With a 24-frame ingress budget it delivered 5.96 and 6.03 Gbit/s, versus 4.91 and 4.94 Gbit/s for the fastest peer. smoltcp led TCP receive in that bounded run. [Linux medians and ranges](benchmarks/results/summary.csv) · [Unlimited-ingress chart](benchmarks/results/throughput.svg) · [Faster links and TCP offload](benchmarks/results/extended.svg)
+
+![Single-workload Linux TAP receiver goodput](benchmarks/results/throughput-isolated.svg)
+![STM32F429 firmware flash and static RAM](benchmarks/results/footprint.svg)
+
+The original authors also measured throughput on an STM32F429 board. In that published run, Xarxa led six workloads and tied lwIP on both paced UDP receive workloads. The figures above use the current tree. [Published board throughput chart](https://raw.githubusercontent.com/embassy-rs/xarxa-bench/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-throughput.svg) · [Published board data](https://github.com/embassy-rs/xarxa-bench/blob/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-results.json) · [Upstream benchmark source](https://github.com/embassy-rs/xarxa-bench/tree/97d172909a8e29d6b5c267c4e31ecff28dc43d16)
 
 ## Features
 
@@ -74,7 +82,8 @@ Benchmark source code is available [here](https://github.com/embassy-rs/xarxa-be
   - Each interface has its own configuration (like IP addresses)
   - A route table chooses which interface to use on egress.
   - Mixing mediums in is supported.
-  - The driver reports its hardware address and link state to the stack.
+  - The driver reports its hardware address and link state to the stack. Routing skips down links. DHCP and SLAAC restart when a link comes back up.
+  - AnyIP accepts additional unicast prefixes routed via an address assigned to the receiving interface. Enable it per interface with `set_any_ip` (feature `any-ip`).
 - Ethernet interface medium (feature `medium-ethernet`)
   - Does IPv4 ARP, IPv6 NDISC.
   - Neighbor cache with expiry, renewal on use.
@@ -97,6 +106,9 @@ Benchmark source code is available [here](https://github.com/embassy-rs/xarxa-be
   - Reassembly (feature `ipv4-reassembly`)
 - IPv6 (feature `ipv6`)
   - Link-local address automatically derived from the MAC address (EUI-64).
+  - Duplicate address detection for link-local, manual, and SLAAC addresses (feature `ipv6-dad`). Enable it per interface with `set_dad_enabled` and inspect `IfaceAddr::state` for conflicts.
+  - Recursive DNS servers from router advertisements, with per-interface lifetimes (feature `rdnss`). `DnsClient::new_rdnss` uses the advertising link for DNS queries.
+  - Source fragmentation and destination reassembly (features `ipv6-fragmentation` and `ipv6-reassembly`). Reassembly uses the packet pool and a bounded set of slots, scoped to each arriving interface.
   - SLAAC: addresses and default routes from router advertisements, with lifetimes. (feature `slaac`)
 - ICMP
   - Automatically replies to pings. (feature `icmp-ping-reply`)
@@ -121,7 +133,8 @@ Benchmark source code is available [here](https://github.com/embassy-rs/xarxa-be
   - Delayed ACK (defaults to enabled, can be turned off)
   - Zero-window probes
   - TCP Timestamps (feature `tcp-timestamps`)
-  - TCP SACK, sending ranges only (feature `tcp-sack`)
+  - TCP segmentation offload (feature `tcp-segmentation-offload`) for drivers with a per-family segmentation limit. Linux TUN/TAP supports TCPv4 and TCPv6 GSO with a virtio header.
+  - TCP SACK with a bounded sender scoreboard and selective fast retransmission (feature `tcp-sack`)
 - DNS client (feature `dns`)
   - Multiple servers, retransmission with backoff.
   - Multicast DNS for `.local` names (feature `mdns`)
@@ -135,20 +148,10 @@ Benchmark source code is available [here](https://github.com/embassy-rs/xarxa-be
   - Support for hardware timestamping on both RX and TX. Allows implementing protocols like PTP, NTP. (feature `packetmeta-timestamp`)
   - Opaque ID for correlating packets through the stack. (feature `packetmeta-id`)
 - Checksum offload: interfaces report which checksums they can validate/calculate and the stack skips them.
-
-## Not yet implemented
-
-All of the below is planned. Please open an issue or reach out on [the Matrix chat](https://matrix.to/#/#xarxa:matrix.org) if you want to work on one of these so we don't duplicate work.
-
-- Acting on link state: skipping down interfaces on egress routing, restarting DHCP/SLAAC on link-up.
-- IPv6 DAD (duplicate address detection)
-- IPv6 RDNSS (DNS servers from router advertisements)
-- an equivalent to smoltcp's `any_ip`
-- IPv6 fragmentation and reassembly
-- TCP segmentation offload
-- TCP SACK, acting on ranges received from the peer.
-- Store sockets on a hashmap so packet dispatch is O(1) instead of O(n). (would be optional with a Cargo feature, it's only worth if you have thousands of sockets, i.e. not on embedded)
-- Maybe multithreading. Would require per-socket mutexes etc. (again, optional, would require std)
+- Scatter/gather transmit (feature `tx-scatter-gather`). Synchronous drivers can send a TCP segment from the socket's ring buffer, or a UDP datagram from an application slice. The stack generates the headers and software checksums. Linux TUN/TAP uses one vectored write per frame.
+- Bounded ingress. `Stack::poll_with_budget` limits the number of frames processed per interface before returning to the application. Timers and egress run on every poll.
+- Optional hash-based socket lookup (feature `socket-hashmap`, requires `alloc`). Ingress looks up a bounded set of exact and wildcard bindings. Socket handles and binding precedence are the same as with the fixed-storage tables.
+- Socket I/O from multiple application threads (feature `threaded`, requires `std`). One network thread owns the stack and drivers. Each shared socket has bounded queues and wakes the network thread when it has work.
 
 ## License
 

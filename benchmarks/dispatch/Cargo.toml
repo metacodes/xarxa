@@ -1,0 +1,13 @@
+[package]
+name = "xarxa-dispatch-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+indexed = ["xarxa/socket-hashmap"]
+
+[dependencies]
+xarxa = { path = "../..", default-features = false, features = ["alloc", "medium-ip", "ipv4", "udp"] }

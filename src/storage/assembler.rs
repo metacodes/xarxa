@@ -270,6 +270,10 @@ impl Assembler {
     /// This is required for TCP: we must never drop the next expected segment, or
     /// the protocol might get stuck.
     pub fn add_then_remove_front(&mut self, offset: usize, size: usize) -> Result<usize, TooManyHolesError> {
+        // In-order delivery with no holes leaves the assembler empty.
+        if offset == 0 && self.is_empty() {
+            return Ok(size);
+        }
         // This is the only case where a segment at offset=0 would cause the
         // total amount of contigs to rise (and therefore can potentially cause
         // a TooManyHolesError). Handle it in a way that is guaranteed to succeed.

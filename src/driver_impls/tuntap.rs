@@ -1,86 +1,49 @@
+use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
 
 use crate::driver::{Capabilities, Driver};
 use crate::driver::{DriverBuf, RxWanted};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::iface::Medium;
-#[cfg(feature = "medium-ethernet")]
+#[cfg(all(feature = "medium-ethernet", any(target_os = "linux", target_os = "android")))]
 use crate::wire::ETHERNET_HEADER_LEN;
 use crate::wire::HardwareAddress;
 
-const SIOCGIFMTU: libc::c_ulong = 0x8921;
-
-// Constant definition as per
-// https://github.com/golang/sys/blob/master/unix/zerrors_linux_<arch>.go
-const TUNSETIFF: libc::c_ulong = if cfg!(any(
-    target_arch = "mips",
-    all(target_arch = "mips", target_endian = "little"),
-    target_arch = "mips64",
-    all(target_arch = "mips64", target_endian = "little"),
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-    all(target_arch = "powerpc64", target_endian = "little"),
-    target_arch = "sparc64"
-)) {
-    0x800454CA
-} else {
-    0x400454CA
-};
-#[cfg(feature = "medium-ip")]
-const IFF_TUN: libc::c_int = 0x0001;
-#[cfg(feature = "medium-ethernet")]
-const IFF_TAP: libc::c_int = 0x0002;
-const IFF_NO_PI: libc::c_int = 0x1000;
-
-#[repr(C)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[derive(Debug)]
-struct ifreq {
-    ifr_name: [libc::c_char; libc::IF_NAMESIZE],
-    ifr_data: libc::c_int, /* ifr_ifindex or ifr_mtu */
-}
-
-fn ifreq_for(name: &str) -> ifreq {
-    let mut ifreq = ifreq {
-        ifr_name: [0; libc::IF_NAMESIZE],
-        ifr_data: 0,
-    };
-    for (i, byte) in name.as_bytes().iter().enumerate() {
-        ifreq.ifr_name[i] = *byte as libc::c_char
-    }
-    ifreq
-}
-
-fn ifreq_ioctl(lower: libc::c_int, ifreq: &mut ifreq, cmd: libc::c_ulong) -> io::Result<libc::c_int> {
-    unsafe {
-        let res = libc::ioctl(lower, cmd as _, ifreq as *mut ifreq);
-        if res == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    Ok(ifreq.ifr_data)
-}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::ifreq::IfReq;
 
 /// A driver for a virtual TUN (IP) or TAP (Ethernet) interface.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug)]
 pub struct TunTapDriver {
-    lower: libc::c_int,
+    #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+    lower: TapFd,
+    #[cfg(feature = "tcp-segmentation-offload")]
+    vnet_header: bool,
     mtu: usize,
     hardware_addr: HardwareAddress,
     /// The buffer the next frame is received into, given by the stack.
     rx_buf: Option<DriverBuf>,
 }
 
+#[derive(Debug)]
+enum TapFd {
+    File(File),
+    Raw(RawFd),
+}
+
 impl AsRawFd for TunTapDriver {
     fn as_raw_fd(&self) -> RawFd {
-        self.lower
+        match &self.lower {
+            TapFd::File(file) => file.as_raw_fd(),
+            TapFd::Raw(fd) => *fd,
+        }
     }
 }
 
 impl TunTapDriver {
-    /// Attaches to a TUN/TAP interface called `name`, or creates it if it does not exist.
+    /// Attaches to a Linux or Android TUN/TAP interface called `name`, or creates it if it does not exist.
     ///
     /// `hardware_addr` is the address the interface reports to the stack, and picks the
     /// medium: [`HardwareAddress::Ip`] opens a TUN interface, an Ethernet address opens a
@@ -90,26 +53,30 @@ impl TunTapDriver {
     /// no special privileges are needed. Otherwise, this requires superuser privileges
     /// or a corresponding capability set on the executable.
     pub fn new(name: &str, hardware_addr: HardwareAddress) -> io::Result<TunTapDriver> {
-        let medium = hardware_addr.medium();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::fs::OpenOptions;
+            use std::os::unix::fs::OpenOptionsExt;
 
-        let lower = unsafe {
-            let lower = libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK);
-            if lower == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            lower
-        };
-
-        let mut ifreq = ifreq_for(name);
-        Self::attach_interface_ifreq(lower, medium, &mut ifreq)?;
-        let mtu = Self::mtu_ifreq(medium, &mut ifreq)?;
-
-        Ok(TunTapDriver {
-            lower,
-            mtu,
-            hardware_addr,
-            rx_buf: None,
-        })
+            let medium = hardware_addr.medium();
+            let mut ifreq = IfReq::new(name)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/net/tun")?;
+            Self::attach_interface_ifreq(file.as_raw_fd(), medium, &mut ifreq)?;
+            let mtu = Self::mtu_ifreq(medium, &mut ifreq)?;
+            Self::from_file(file, hardware_addr, mtu)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (name, hardware_addr);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use a TUN/TAP file descriptor on this platform",
+            ))
+        }
     }
 
     /// Attaches to a TUN/TAP interface specified by file descriptor `fd`.
@@ -120,20 +87,77 @@ impl TunTapDriver {
     /// `hardware_addr` is the address the interface reports to the stack, and picks the
     /// medium, as in [`new`](Self::new).
     pub fn from_fd(fd: RawFd, hardware_addr: HardwareAddress, mtu: usize) -> io::Result<TunTapDriver> {
-        Ok(TunTapDriver {
-            lower: fd,
-            mtu,
-            hardware_addr,
-            rx_buf: None,
-        })
+        Ok(Self::with_fd(TapFd::Raw(fd), hardware_addr, mtu))
     }
 
-    fn attach_interface_ifreq(lower: libc::c_int, medium: Medium, ifr: &mut ifreq) -> io::Result<()> {
+    /// Take ownership of an open, nonblocking TUN/TAP file carrying ordinary
+    /// frames. The MTU includes any link header.
+    pub fn from_file(file: File, hardware_addr: HardwareAddress, mtu: usize) -> io::Result<Self> {
+        #[cfg(feature = "medium-ieee802154")]
+        if matches!(hardware_addr, HardwareAddress::Ieee802154(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported TUN/TAP medium",
+            ));
+        }
+        Ok(Self::with_fd(TapFd::File(file), hardware_addr, mtu))
+    }
+
+    fn with_fd(lower: TapFd, hardware_addr: HardwareAddress, mtu: usize) -> Self {
+        Self {
+            lower,
+            mtu,
+            hardware_addr,
+            #[cfg(feature = "tcp-segmentation-offload")]
+            vnet_header: false,
+            rx_buf: None,
+        }
+    }
+
+    /// Take ownership of a nonblocking Linux TUN/TAP file opened with
+    /// `IFF_NO_PI | IFF_VNET_HDR`, a native-endian 10-byte virtio header,
+    /// and host-to-userspace offloads disabled (`TUNSETOFFLOAD = 0`).
+    /// `mtu` includes any Ethernet header, as in [`Capabilities`].
+    ///
+    /// The kernel segments writes submitted by the stack. The pool needs
+    /// room for the virtio header and more than one MSS to use offload.
+    #[cfg(all(
+        feature = "tcp-segmentation-offload",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub fn from_file_with_vnet_header(
+        file: std::fs::File,
+        hardware_addr: HardwareAddress,
+        mtu: usize,
+    ) -> io::Result<Self> {
+        let mut driver = Self::from_file(file, hardware_addr, mtu)?;
+        driver.vnet_header = true;
+        Ok(driver)
+    }
+
+    #[cfg(feature = "tcp-segmentation-offload")]
+    fn send_vnet(&mut self, mut buf: DriverBuf, header: [u8; super::vnet::LEN]) -> Result<(), DriverBuf> {
+        if !buf.ensure_headroom(header.len()) {
+            return Err(buf);
+        }
+        buf.push_front(header.len());
+        buf[..header.len()].copy_from_slice(&header);
+        match self.send(&buf) {
+            Ok(n) if n == buf.len() => Ok(()),
+            _ => {
+                buf.pull_front(header.len());
+                Err(buf)
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn attach_interface_ifreq(lower: libc::c_int, medium: Medium, ifr: &mut IfReq) -> io::Result<()> {
         let mode = match medium {
             #[cfg(feature = "medium-ip")]
-            Medium::Ip => IFF_TUN,
+            Medium::Ip => libc::IFF_TUN,
             #[cfg(feature = "medium-ethernet")]
-            Medium::Ethernet => IFF_TAP,
+            Medium::Ethernet => libc::IFF_TAP,
             #[cfg(feature = "medium-ieee802154")]
             Medium::Ieee802154 => {
                 return Err(io::Error::new(
@@ -142,11 +166,11 @@ impl TunTapDriver {
                 ));
             }
         };
-        ifr.ifr_data = mode | IFF_NO_PI;
-        ifreq_ioctl(lower, ifr, TUNSETIFF).map(|_| ())
+        ifr.attach_tun(lower, (mode | libc::IFF_NO_PI) as i16)
     }
 
-    fn mtu_ifreq(medium: Medium, ifr: &mut ifreq) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn mtu_ifreq(medium: Medium, ifr: &mut IfReq) -> io::Result<usize> {
         let lower = unsafe {
             let lower = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_IP);
             if lower == -1 {
@@ -155,7 +179,7 @@ impl TunTapDriver {
             lower
         };
 
-        let ip_mtu = ifreq_ioctl(lower, ifr, SIOCGIFMTU).map(|mtu| mtu as usize);
+        let ip_mtu = ifr.mtu(lower);
 
         unsafe {
             libc::close(lower);
@@ -180,7 +204,7 @@ impl TunTapDriver {
 
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         unsafe {
-            let len = libc::read(self.lower, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+            let len = libc::read(self.as_raw_fd(), buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
             if len == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -190,7 +214,7 @@ impl TunTapDriver {
 
     fn send(&mut self, buffer: &[u8]) -> io::Result<usize> {
         unsafe {
-            let len = libc::write(self.lower, buffer.as_ptr() as *const libc::c_void, buffer.len());
+            let len = libc::write(self.as_raw_fd(), buffer.as_ptr() as *const libc::c_void, buffer.len());
             if len == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -201,8 +225,10 @@ impl TunTapDriver {
 
 impl Drop for TunTapDriver {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.lower);
+        if let TapFd::Raw(fd) = self.lower {
+            unsafe {
+                libc::close(fd);
+            }
         }
     }
 }
@@ -212,6 +238,22 @@ impl Driver for TunTapDriver {
         let mut caps = Capabilities::default();
         caps.medium = self.hardware_addr.medium().into();
         caps.max_transmission_unit = self.mtu;
+        #[cfg(feature = "tx-scatter-gather")]
+        {
+            caps.tx_scatter_gather = matches!(self.lower, TapFd::File(_));
+        }
+        #[cfg(feature = "tcp-segmentation-offload")]
+        if self.vnet_header {
+            caps.tx_headroom = super::vnet::LEN;
+            #[cfg(feature = "tx-scatter-gather")]
+            {
+                caps.tx_scatter_gather = false;
+            }
+            caps.tcp_segmentation = crate::driver::TcpSegmentation {
+                ipv4: u16::MAX,
+                ipv6: u16::MAX,
+            };
+        }
         caps
     }
 
@@ -243,6 +285,14 @@ impl Driver for TunTapDriver {
         match self.recv(&mut buf[..]) {
             Ok(size) => {
                 buf.set_len(size);
+                #[cfg(feature = "tcp-segmentation-offload")]
+                if self.vnet_header {
+                    if size < super::vnet::LEN || buf[0] & 1 != 0 || buf[1] != 0 {
+                        self.rx_buf = Some(buf);
+                        return None;
+                    }
+                    buf.pull_front(super::vnet::LEN);
+                }
                 Some(buf)
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -254,6 +304,10 @@ impl Driver for TunTapDriver {
     }
 
     fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
+        #[cfg(feature = "tcp-segmentation-offload")]
+        if self.vnet_header {
+            return self.send_vnet(buf, [0; super::vnet::LEN]);
+        }
         match self.send(&buf) {
             Ok(_) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -262,6 +316,41 @@ impl Driver for TunTapDriver {
             }
             Err(err) => core::panic!("{}", err),
         }
+    }
+
+    #[cfg(feature = "tx-scatter-gather")]
+    fn transmit_vectored(&mut self, header: &[u8], payload: [&[u8]; 2], _: crate::driver::PacketMeta) -> bool {
+        use std::io::{IoSlice, Write};
+
+        let TapFd::File(file) = &mut self.lower else {
+            return false;
+        };
+        #[cfg(feature = "tcp-segmentation-offload")]
+        if self.vnet_header {
+            return false;
+        }
+        let slices = [IoSlice::new(header), IoSlice::new(payload[0]), IoSlice::new(payload[1])];
+        let count = if payload[1].is_empty() { 2 } else { 3 };
+        match file.write_vectored(&slices[..count]) {
+            Ok(n) => n == header.len() + payload[0].len() + payload[1].len(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
+            Err(err) => core::panic!("{}", err),
+        }
+    }
+
+    #[cfg(feature = "tcp-segmentation-offload")]
+    fn transmit_segmented(&mut self, mut buf: DriverBuf, mss: u16) -> Result<(), DriverBuf> {
+        if !self.vnet_header || mss == 0 {
+            return Err(buf);
+        }
+        let link_len = crate::iface::link_header_len(self.hardware_addr.medium());
+        let Some(header) = super::vnet::tcp_header(&mut buf, link_len, mss) else {
+            return Err(buf);
+        };
+        self.send_vnet(buf, header).map_err(|mut buf| {
+            super::vnet::clear_checksums(&mut buf, link_len, header);
+            buf
+        })
     }
 
     fn can_transmit(&mut self) -> bool {

@@ -19,7 +19,11 @@ open_enum! {
         /// Redirected Header
         RedirectedHeader    = 0x4,
         /// MTU
-        Mtu                 = 0x5
+        Mtu                 = 0x5,
+        /// Nonce (RFC 3971).
+        Nonce               = 14,
+        /// Recursive DNS Server (RFC 8106).
+        RecursiveDnsServer  = 25
     }
 }
 
@@ -239,6 +243,23 @@ impl<'a> NdiscOption<'a> {
 }
 
 impl<'a> NdiscOption<'a> {
+    /// Lifetime in seconds and the addresses of a Recursive DNS Server option.
+    /// A lifetime of `u32::MAX` means infinity (RFC 8106 section 5.1).
+    #[cfg(feature = "rdnss")]
+    pub fn rdnss(&self) -> Option<(u32, impl Iterator<Item = Ipv6Addr> + '_)> {
+        let len = self.data_len();
+        if self.option_type() != Type::RecursiveDnsServer || len < 3 || len.is_multiple_of(2) {
+            return None;
+        }
+        let data = self.data();
+        Some((
+            NetworkEndian::read_u32(&data[2..6]),
+            data[6..]
+                .chunks_exact(16)
+                .map(|bytes| Ipv6Addr::from_octets(bytes.try_into().unwrap())),
+        ))
+    }
+
     /// Return the option data.
     #[inline]
     pub fn data(&self) -> &[u8] {

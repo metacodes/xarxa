@@ -7,7 +7,7 @@ use crate::config::{TCP_LISTENER_BACKLOG, TCP_LISTENER_COUNT};
 use crate::iface::IfaceHandle;
 use crate::rand::Rand;
 use crate::stack::{IfaceBinding, Stack, addr_score};
-use crate::storage::{BoundedVec, Slab};
+use crate::storage::{BoundedVec, SocketSlab as Slab};
 use crate::tcp::TcpSeqNumber;
 use crate::tcp::congestion::Controller as _;
 #[cfg(feature = "async")]
@@ -57,6 +57,14 @@ pub(crate) struct TcpListenerState {
     queue: BoundedVec<PendingSyn, TCP_LISTENER_BACKLOG>,
     #[cfg(feature = "async")]
     accept_waker: WakerRegistration,
+}
+
+#[cfg(feature = "socket-hashmap")]
+impl crate::storage::socket_index::Indexed for TcpListenerState {
+    type Key = (Option<IfaceHandle>, ListenSocketAddr);
+    fn key(&self) -> Option<Self::Key> {
+        (self.local.port != 0).then_some((self.binding.iface(), self.local))
+    }
 }
 
 impl TcpListenerState {
@@ -137,21 +145,14 @@ impl TcpListenerState {
     /// was removed. The client gave up before we accepted. The only acceptable
     /// sequence number for a connection with nothing received past the SYN is
     /// exactly RCV.NXT.
-    fn process_rst(&mut self, src_addr: &IpAddr, dst_addr: &IpAddr, repr: &TcpRepr) -> bool {
-        debug_assert!(repr.control == TcpControl::Rst);
+    fn reset_position(&self, src_addr: &IpAddr, dst_addr: &IpAddr, repr: &TcpRepr) -> Option<usize> {
         let tuple = Tuple {
             local: SocketAddr::new(*dst_addr, repr.dst_port),
             remote: SocketAddr::new(*src_addr, repr.src_port),
         };
-        // The queue holds at most one SYN per 4-tuple.
-        match self.queue.iter().position(|s| s.tuple == tuple) {
-            Some(i) if self.queue[i].recv_next == repr.seq_number => {
-                self.queue.remove(i);
-                trace!("listener: queued SYN {} reset by remote", tuple);
-                true
-            }
-            _ => false,
-        }
+        self.queue
+            .iter()
+            .position(|s| s.tuple == tuple && s.recv_next == repr.seq_number)
     }
 }
 
@@ -171,26 +172,64 @@ pub(crate) fn process_listeners(
     dst_addr: &IpAddr,
     repr: &TcpRepr,
 ) -> bool {
+    #[cfg(feature = "socket-hashmap")]
+    let keys = || {
+        use crate::storage::socket_index::{addresses, bindings};
+        bindings(iface).flat_map(|binding| {
+            addresses(*dst_addr).map(|addr| {
+                (
+                    binding,
+                    ListenSocketAddr {
+                        addr,
+                        port: repr.dst_port,
+                    },
+                )
+            })
+        })
+    };
     match repr.control {
         TcpControl::Syn if repr.ack_number.is_none() => {
-            let mut best: Option<(usize, u8)> = None;
-            for (index, listener) in listeners.iter() {
-                if let Some(score) = listener.match_score(iface, dst_addr, repr.dst_port)
-                    && best.is_none_or(|(_, best_score)| score > best_score)
-                {
-                    best = Some((index, score));
+            #[cfg(feature = "socket-hashmap")]
+            let selected = listeners.best(keys(), |l| l.match_score(iface, dst_addr, repr.dst_port));
+            #[cfg(not(feature = "socket-hashmap"))]
+            let selected = {
+                let mut best: Option<(usize, u8)> = None;
+                for (index, listener) in listeners.iter() {
+                    if let Some(score) = listener.match_score(iface, dst_addr, repr.dst_port)
+                        && best.is_none_or(|(_, best_score)| score > best_score)
+                    {
+                        best = Some((index, score));
+                    }
                 }
-            }
-            if let Some((index, _)) = best {
+                best.map(|(index, _)| index)
+            };
+            if let Some(index) = selected {
                 listeners.get_mut(index).record_syn(src_addr, dst_addr, repr);
                 true
             } else {
                 false
             }
         }
-        TcpControl::Rst => listeners
-            .iter_mut()
-            .any(|(_, listener)| listener.binding.matches(iface) && listener.process_rst(src_addr, dst_addr, repr)),
+        TcpControl::Rst => {
+            let position = |listener: &TcpListenerState| listener.reset_position(src_addr, dst_addr, repr);
+            #[cfg(feature = "socket-hashmap")]
+            let selected = listeners
+                .best(keys(), |l| position(l).map(|_| 0))
+                .and_then(|i| position(listeners.get(i)).map(|pos| (i, pos)));
+            #[cfg(not(feature = "socket-hashmap"))]
+            let selected = listeners
+                .iter()
+                .filter(|(_, l)| l.binding.matches(iface))
+                .find_map(|(i, l)| position(l).map(|pos| (i, pos)));
+            if let Some((i, pos)) = selected {
+                let removed = listeners.get_mut(i).queue.remove(pos);
+                trace!("listener: queued SYN {} reset by remote", removed.tuple);
+                let _ = removed;
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -324,15 +363,20 @@ impl TcpListener<'_> {
             return Err(ListenError::InvalidState);
         }
         let binding = self.inner().binding;
-        if self
+        #[cfg(feature = "socket-hashmap")]
+        let in_use = self.listeners.contains_other((binding.iface(), local), self.index);
+        #[cfg(not(feature = "socket-hashmap"))]
+        let in_use = self
             .listeners
             .iter()
-            .any(|(i, l)| i != self.index && l.local == local && l.binding == binding)
-        {
+            .any(|(i, l)| i != self.index && l.local == local && l.binding == binding);
+        if in_use {
             return Err(ListenError::InUse);
         }
 
         self.inner_mut().local = local;
+        #[cfg(feature = "socket-hashmap")]
+        self.listeners.refresh(self.index);
         Ok(())
     }
 
@@ -379,6 +423,8 @@ impl TcpListener<'_> {
         // Wake the task waiting, so it can notice the listener is closed.
         #[cfg(feature = "async")]
         state.accept_waker.wake();
+        #[cfg(feature = "socket-hashmap")]
+        self.listeners.refresh(self.index);
     }
 
     /// Whether the listener is listening.

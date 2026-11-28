@@ -7,41 +7,12 @@ use crate::driver::{DriverBuf, RxWanted};
 use crate::iface::Medium;
 use crate::wire::HardwareAddress;
 
-const SIOCGIFMTU: libc::c_ulong = 0x8921;
-const SIOCGIFINDEX: libc::c_ulong = 0x8933;
+use super::ifreq::IfReq;
+
 #[cfg(feature = "medium-ethernet")]
 const ETH_P_ALL: libc::c_short = 0x0003;
 #[cfg(feature = "medium-ieee802154")]
 const ETH_P_IEEE802154: libc::c_short = 0x00F6;
-
-#[repr(C)]
-#[derive(Debug)]
-struct ifreq {
-    ifr_name: [libc::c_char; libc::IF_NAMESIZE],
-    ifr_data: libc::c_int, /* ifr_ifindex or ifr_mtu */
-}
-
-fn ifreq_for(name: &str) -> ifreq {
-    let mut ifreq = ifreq {
-        ifr_name: [0; libc::IF_NAMESIZE],
-        ifr_data: 0,
-    };
-    for (i, byte) in name.as_bytes().iter().enumerate() {
-        ifreq.ifr_name[i] = *byte as libc::c_char
-    }
-    ifreq
-}
-
-fn ifreq_ioctl(lower: libc::c_int, ifreq: &mut ifreq, cmd: libc::c_ulong) -> io::Result<libc::c_int> {
-    unsafe {
-        let res = libc::ioctl(lower, cmd as _, ifreq as *mut ifreq);
-        if res == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    Ok(ifreq.ifr_data)
-}
 
 /// A driver over a packet socket bound to a host interface, sending and receiving
 /// whole frames.
@@ -103,6 +74,7 @@ impl RawSocketDriver {
             }
         };
 
+        let mut ifreq = IfReq::new(name)?;
         let lower = unsafe {
             let lower = libc::socket(
                 libc::AF_PACKET,
@@ -121,12 +93,11 @@ impl RawSocketDriver {
             hardware_addr,
             rx_buf: None,
         };
-        let mut ifreq = ifreq_for(name);
 
         let sockaddr = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as u16,
             sll_protocol: protocol.to_be() as u16,
-            sll_ifindex: ifreq_ioctl(lower, &mut ifreq, SIOCGIFINDEX)?,
+            sll_ifindex: ifreq.index(lower)?,
             sll_hatype: 1,
             sll_pkttype: 0,
             sll_halen: 6,
@@ -143,7 +114,7 @@ impl RawSocketDriver {
             }
         }
 
-        let mtu = ifreq_ioctl(lower, &mut ifreq, SIOCGIFMTU)? as usize;
+        let mtu = ifreq.mtu(lower)?;
         driver.mtu = match medium {
             // SIOCGIFMTU returns the IP MTU (typically 1500 bytes.)
             // xarxa counts the entire Ethernet packet in the MTU, so add the Ethernet header size to it.

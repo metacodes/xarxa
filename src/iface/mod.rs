@@ -7,6 +7,10 @@
 //!
 //! An interface can also hand out addresses itself, as a [`dhcpv4_server`].
 
+#[cfg(feature = "ipv6-dad")]
+mod dad;
+#[cfg(feature = "ipv6-dad")]
+pub use dad::AddressState;
 #[cfg(feature = "dhcpv4")]
 pub mod dhcpv4;
 #[cfg(feature = "dhcpv4-server")]
@@ -20,7 +24,11 @@ pub use crate::multicast::MulticastError;
 use crate::config::{IFACE_ADDR_COUNT, IFACE_COUNT};
 use crate::driver::{Capabilities, ChecksumCapabilities, Driver, LinkState};
 use crate::error::Full;
-#[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+#[cfg(any(
+    feature = "ipv4-fragmentation",
+    feature = "ipv6-fragmentation",
+    feature = "sixlowpan-fragmentation"
+))]
 use crate::fragmentation::Fragmenter;
 #[cfg(any(
     feature = "udp",
@@ -241,6 +249,9 @@ pub struct IfaceAddr {
     /// signal that a prefix is on its way out while addresses formed from it
     /// still work.
     pub preferred: Preferred,
+    /// Whether duplicate address detection has cleared this address for use.
+    #[cfg(feature = "ipv6-dad")]
+    pub state: AddressState,
 }
 
 /// Whether an address is preferred, or deprecated.
@@ -265,6 +276,19 @@ impl IfaceAddr {
             cidr,
             origin: AddrOrigin::Manual,
             preferred: Preferred::Always,
+            #[cfg(feature = "ipv6-dad")]
+            state: crate::iface::AddressState::Assigned,
+        }
+    }
+
+    fn is_assigned(&self) -> bool {
+        #[cfg(feature = "ipv6-dad")]
+        {
+            self.state == AddressState::Assigned
+        }
+        #[cfg(not(feature = "ipv6-dad"))]
+        {
+            true
         }
     }
 
@@ -305,6 +329,8 @@ pub(crate) fn link_local_addr(hardware_addr: HardwareAddress) -> Option<IfaceAdd
         cidr: IpCidr::new(Ipv6Addr::from(bytes).into(), 64),
         origin: AddrOrigin::LinkLocal,
         preferred: Preferred::Always,
+        #[cfg(feature = "ipv6-dad")]
+        state: crate::iface::AddressState::Assigned,
     })
 }
 
@@ -355,6 +381,8 @@ pub(crate) fn min_ip_room(medium: Medium) -> usize {
 
 /// An interface added to the stack, with its configuration.
 pub(crate) struct IfaceState<'d> {
+    #[cfg(all(feature = "rdnss", feature = "dns"))]
+    pub(crate) instance: u64,
     pub(crate) handle: IfaceHandle,
     pub(crate) driver: MaybeBox<'d, dyn Driver + 'd>,
     /// The driver's medium, converted and checked when the interface is added.
@@ -381,14 +409,22 @@ pub(crate) struct IfaceState<'d> {
     pub(crate) dhcpv4_server: Option<self::dhcpv4_server::Server>,
     #[cfg(feature = "slaac")]
     pub(crate) slaac: Option<self::slaac::Slaac>,
-    /// Link state at the previous poll, for spotting a change.
+    #[cfg(feature = "any-ip")]
+    pub(crate) any_ip: bool,
+    #[cfg(feature = "ipv6-dad")]
+    pub(crate) dad: dad::Dad,
+    /// Link state sampled at installation and before each poll.
     pub(crate) last_link_state: crate::driver::LinkState,
     /// Whether the driver is starved, as it last said. Counted in the stack's
     /// [`Buffers`](crate::buffers::Buffers), only change it through them.
     pub(crate) rx_starved: bool,
     #[cfg(feature = "multicast")]
     pub(crate) multicast: crate::multicast::State,
-    #[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+    #[cfg(any(
+        feature = "ipv4-fragmentation",
+        feature = "ipv6-fragmentation",
+        feature = "sixlowpan-fragmentation"
+    ))]
     pub(crate) fragmenter: Fragmenter,
     #[cfg(feature = "medium-ieee802154")]
     pub(crate) sixlowpan: crate::sixlowpan::State,
@@ -431,6 +467,25 @@ impl<'d> Iface<'_, 'd> {
         self.state_mut().driver.link_state()
     }
 
+    /// Whether this interface accepts unassigned unicast addresses via local gateway routes.
+    #[cfg(feature = "any-ip")]
+    pub fn any_ip(&self) -> bool {
+        self.state().any_ip
+    }
+
+    /// Enable or disable AnyIP on this interface. Disabled by default.
+    ///
+    /// An unassigned unicast destination is local if the most specific route
+    /// through this interface has one of its assigned addresses as its gateway.
+    /// The extra addresses are never chosen automatically as source addresses.
+    #[cfg(feature = "any-ip")]
+    pub fn set_any_ip(&mut self, enabled: bool) {
+        if self.state().any_ip != enabled {
+            self.state_mut().any_ip = enabled;
+            self.invalidate();
+        }
+    }
+
     /// The interface's IP-layer MTU: the device MTU minus the link-layer header,
     /// clamped to what a [`DriverBuf`](crate::driver::DriverBuf) can carry after
     /// the device's [`tx_headroom`](Capabilities::tx_headroom) and the link-layer
@@ -469,7 +524,12 @@ impl<'d> Iface<'_, 'd> {
         #[cfg(all(any(feature = "medium-ethernet", feature = "medium-ieee802154"), feature = "ipv6"))]
         {
             let had = self.state_mut().remove_ip_addrs(AddrOrigin::LinkLocal);
-            if let Some(ll) = link_local_addr(addr) {
+            #[allow(unused_mut)]
+            if let Some(mut ll) = link_local_addr(addr) {
+                #[cfg(feature = "ipv6-dad")]
+                if self.state().dad.enabled {
+                    ll.state = AddressState::Tentative;
+                }
                 if self.state_mut().ip_addrs.push(ll).is_err() {
                     warn!("iface: address table full, link-local address not assigned");
                 }
@@ -508,16 +568,17 @@ impl<'d> Iface<'_, 'd> {
     pub fn add_ip_addr(&mut self, cidr: IpCidr) -> Result<Option<IpCidr>, AddrError> {
         check_assignable(&cidr)?;
 
+        let new = self.state().manual_address(cidr);
         let ip_addrs = &mut self.state_mut().ip_addrs;
         match ip_addrs.iter().position(|old| old.cidr.address() == cidr.address()) {
             Some(index) if ip_addrs[index].cidr == cidr => Ok(Some(cidr)),
             Some(index) => {
-                let old = core::mem::replace(&mut ip_addrs[index], IfaceAddr::manual(cidr));
+                let old = core::mem::replace(&mut ip_addrs[index], new);
                 self.invalidate();
                 Ok(Some(old.cidr))
             }
             None => {
-                ip_addrs.push(IfaceAddr::manual(cidr)).map_err(|_| AddrError::Full)?;
+                ip_addrs.push(new).map_err(|_| AddrError::Full)?;
                 self.state_mut().config_changed();
                 Ok(None)
             }
@@ -552,7 +613,9 @@ impl<'d> Iface<'_, 'd> {
         let mut addrs: Vec<IfaceAddr, IFACE_ADDR_COUNT> = Vec::new();
         for cidr in new_addrs {
             check_assignable(&cidr)?;
-            addrs.push(IfaceAddr::manual(cidr)).map_err(|_| AddrError::Full)?;
+            addrs
+                .push(self.state().manual_address(cidr))
+                .map_err(|_| AddrError::Full)?;
         }
         #[cfg(all(any(feature = "medium-ethernet", feature = "medium-ieee802154"), feature = "ipv6"))]
         for a in self.state().ip_addrs.iter() {
@@ -660,6 +723,13 @@ impl<'d> Iface<'_, 'd> {
     #[cfg(feature = "slaac")]
     pub fn slaac(&self) -> Option<&self::slaac::SlaacState> {
         self.state().slaac.as_ref().map(|s| s.state())
+    }
+
+    /// DNS servers advertised on this interface, in wire order. Link-local
+    /// addresses are reachable only through this interface.
+    #[cfg(feature = "rdnss")]
+    pub fn rdnss_servers(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
+        self.state().slaac.iter().flat_map(|slaac| slaac.dns_servers())
     }
 
     /// The lease the DHCPv4 client currently holds, if any.
@@ -822,6 +892,8 @@ impl IfaceState<'_> {
     /// Also keeps the solicited-node multicast groups in step with the addresses,
     /// since every address change passes through here.
     pub(crate) fn config_changed(&mut self) {
+        #[cfg(feature = "ipv6-dad")]
+        self.dad.retain_probe(&self.ip_addrs);
         #[cfg(all(
             feature = "multicast",
             any(feature = "medium-ethernet", feature = "medium-ieee802154"),
@@ -837,18 +909,23 @@ impl IfaceState<'_> {
         self.waker.wake();
     }
 
+    pub(crate) fn link_up(&self) -> bool {
+        self.last_link_state == LinkState::Up
+    }
+
     /// Whether the device can take one more frame right now.
     #[cfg(any(
         feature = "udp",
         feature = "tcp",
         feature = "_raw",
         feature = "ipv4-fragmentation",
+        feature = "ipv6-fragmentation",
         feature = "sixlowpan-fragmentation",
         feature = "medium-ethernet",
         feature = "medium-ieee802154"
     ))]
     pub(crate) fn can_transmit(&mut self) -> bool {
-        self.driver.can_transmit()
+        self.link_up() && self.driver.can_transmit()
     }
 
     #[cfg(feature = "packetmeta-timestamp")]
@@ -879,16 +956,34 @@ impl IfaceState<'_> {
         if !self.can_transmit() {
             return Err(Blocked::DeviceBusy);
         }
-        #[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+        #[cfg(any(
+            feature = "ipv4-fragmentation",
+            feature = "ipv6-fragmentation",
+            feature = "sixlowpan-fragmentation"
+        ))]
         if !self.fragmenter.is_idle() {
             return Err(Blocked::NoBuffer);
         }
         Ok(())
     }
 
+    fn manual_address(&self, cidr: IpCidr) -> IfaceAddr {
+        #[allow(unused_mut)]
+        let mut addr = IfaceAddr::manual(cidr);
+        #[cfg(feature = "ipv6-dad")]
+        if self.dad.enabled && matches!(cidr, IpCidr::V6(_)) {
+            addr.state = self
+                .ip_addrs
+                .iter()
+                .find(|a| a.cidr.address() == cidr.address())
+                .map_or(AddressState::Tentative, |a| a.state);
+        }
+        addr
+    }
+
     /// The assigned addresses, without their origin.
     pub(crate) fn cidrs(&self) -> impl Iterator<Item = &IpCidr> + '_ {
-        self.ip_addrs.iter().map(|a| &a.cidr)
+        self.ip_addrs.iter().filter(|a| a.is_assigned()).map(|a| &a.cidr)
     }
 
     /// Remove every address of the given origin, returning whether there was one.
@@ -905,6 +1000,35 @@ impl IfaceState<'_> {
     #[inline(never)] // helps code size
     pub(crate) fn has_ip_addr(&self, addr: IpAddr) -> bool {
         self.cidrs().any(|probe| probe.address() == addr)
+    }
+
+    /// Whether a unicast destination belongs to an AnyIP prefix on this link.
+    #[cfg(feature = "any-ip")]
+    pub(crate) fn any_ip_accepts(&self, addr: IpAddr, routes: &crate::route::Routes) -> bool {
+        self.any_ip
+            && !self
+                .ip_addrs
+                .iter()
+                .any(|a| !a.is_assigned() && a.cidr.address() == addr)
+            && addr.is_unicast()
+            && !self.is_broadcast(&addr)
+            && routes
+                .lookup(&addr, |handle| handle == self.handle)
+                .is_some_and(|route| self.has_ip_addr(route.via_router))
+    }
+
+    pub(crate) fn accepts_host(&self, addr: IpAddr, _routes: &crate::route::Routes) -> bool {
+        if self.has_ip_addr(addr) {
+            return true;
+        }
+        #[cfg(feature = "any-ip")]
+        {
+            self.any_ip_accepts(addr, _routes)
+        }
+        #[cfg(not(feature = "any-ip"))]
+        {
+            false
+        }
     }
 
     #[inline(never)] // helps code size
@@ -963,7 +1087,7 @@ impl IfaceState<'_> {
             #[cfg(feature = "ipv4")]
             IpAddr::V4(addr) => self.get_source_address_ipv4(addr).map(IpAddr::V4),
             #[cfg(feature = "ipv6")]
-            IpAddr::V6(addr) => Some(IpAddr::V6(self.get_source_address_ipv6(addr))),
+            IpAddr::V6(addr) => self.get_source_address_ipv6(addr).map(IpAddr::V6),
         }
     }
 
@@ -982,6 +1106,11 @@ impl IfaceState<'_> {
     /// broadcast addresses.
     #[cfg(feature = "ipv4")]
     pub(crate) fn is_broadcast_v4(&self, address: Ipv4Addr) -> bool {
+        // /30 is the longest prefix with a broadcast address. At least the
+        // last two bits must be set, regardless of the interface's prefixes.
+        if address.to_bits() & 3 != 3 {
+            return false;
+        }
         if address.is_broadcast() {
             return true;
         }
@@ -1003,8 +1132,8 @@ impl IfaceState<'_> {
     /// it is not for this interface.
     #[cfg(feature = "ipv4")]
     #[cfg_attr(not(any(feature = "medium-ethernet", feature = "medium-ip")), allow(dead_code))]
-    pub(crate) fn v4_dst_kind(&self, dst_addr: Ipv4Addr) -> Option<DstKind> {
-        if self.has_ip_addr(dst_addr.into()) {
+    pub(crate) fn v4_dst_kind(&self, dst_addr: Ipv4Addr, routes: &crate::route::Routes) -> Option<DstKind> {
+        if self.accepts_host(dst_addr.into(), routes) {
             Some(DstKind::Unicast)
         } else if self.has_multicast_group(dst_addr.into()) {
             Some(DstKind::Multicast)
@@ -1019,8 +1148,8 @@ impl IfaceState<'_> {
     /// addresses, or to a multicast group it listens to. `None` if it is not for
     /// this interface.
     #[cfg(feature = "ipv6")]
-    pub(crate) fn v6_dst_kind(&self, dst_addr: Ipv6Addr) -> Option<DstKind> {
-        if self.has_ip_addr(dst_addr.into()) {
+    pub(crate) fn v6_dst_kind(&self, dst_addr: Ipv6Addr, routes: &crate::route::Routes) -> Option<DstKind> {
+        if self.accepts_host(dst_addr.into(), routes) {
             Some(DstKind::Unicast)
         } else if self.has_multicast_group(dst_addr.into()) {
             Some(DstKind::Multicast)
@@ -1036,8 +1165,8 @@ impl IfaceState<'_> {
     /// [RFC 4291 § 2.7.1]: https://tools.ietf.org/html/rfc4291#section-2.7.1
     #[cfg(feature = "ipv6")]
     pub(crate) fn has_solicited_node(&self, addr: Ipv6Addr) -> bool {
-        self.cidrs().any(|cidr| {
-            match *cidr {
+        self.ip_addrs.iter().any(|a| {
+            match a.cidr {
                 IpCidr::V6(cidr) => {
                     // Take the lower order 24 bits of the IPv6 address and
                     // append those bits to FF02:0:0:0:0:1:FF00::/104.
@@ -1096,9 +1225,9 @@ impl IfaceState<'_> {
         // the group table had no room for one, so derive them from the addresses
         // directly rather than trusting the group table.
         #[cfg(feature = "ipv6")]
-        for cidr in self.cidrs() {
+        for a in self.ip_addrs.iter() {
             #[allow(irrefutable_let_patterns)]
-            if let IpCidr::V6(cidr) = cidr {
+            if let IpCidr::V6(cidr) = a.cidr {
                 push(cidr.address().solicited_node().multicast_ethernet_addr());
             }
         }
@@ -1126,7 +1255,7 @@ impl IfaceState<'_> {
     /// # Panics
     /// This function panics if the destination address is unspecified.
     #[cfg(feature = "ipv6")]
-    pub(crate) fn get_source_address_ipv6(&self, dst_addr: &Ipv6Addr) -> Ipv6Addr {
+    pub(crate) fn get_source_address_ipv6(&self, dst_addr: &Ipv6Addr) -> Option<Ipv6Addr> {
         assert!(!dst_addr.is_unspecified());
 
         // See RFC 6724 Section 4: Candidate source address
@@ -1162,6 +1291,9 @@ impl IfaceState<'_> {
         // An IPv6 candidate, kept together with the address it came from so that
         // rule 3 can see which candidates the stack has deprecated.
         fn ipv6_candidate(addr: &IfaceAddr) -> Option<(&IfaceAddr, &Ipv6Cidr)> {
+            if !addr.is_assigned() {
+                return None;
+            }
             match &addr.cidr {
                 #[cfg(feature = "ipv4")]
                 IpCidr::V4(_) => None,
@@ -1169,14 +1301,15 @@ impl IfaceState<'_> {
             }
         }
 
-        // If the destination address is a loopback address, or when there are no IPv6 addresses in
-        // the interface, then the loopback address is the only candidate source address.
         if dst_addr.is_loopback() {
-            return Ipv6Addr::LOCALHOST;
+            return Some(Ipv6Addr::LOCALHOST);
         }
-        let Some((mut candidate, mut candidate_cidr)) = self.ip_addrs.iter().find_map(ipv6_candidate) else {
-            return Ipv6Addr::LOCALHOST;
-        };
+        let mut candidates = self
+            .ip_addrs
+            .iter()
+            .filter_map(ipv6_candidate)
+            .filter(|(_, cidr)| is_candidate_source_address(dst_addr, &cidr.address()));
+        let (mut candidate, mut candidate_cidr) = candidates.next()?;
 
         // See RFC 6724 Section 5: Source Address Selection. The rules are a priority
         // ordering, so the first one that tells the two candidates apart decides it and
@@ -1229,16 +1362,12 @@ impl IfaceState<'_> {
             common_prefix_length(cidr, dst_addr) > common_prefix_length(candidate_cidr, dst_addr)
         }
 
-        for (addr, cidr) in self.ip_addrs.iter().filter_map(ipv6_candidate) {
-            if !is_candidate_source_address(dst_addr, &cidr.address()) {
-                continue;
-            }
-
+        for (addr, cidr) in candidates {
             if prefer((candidate, candidate_cidr), (addr, cidr), dst_addr) {
                 (candidate, candidate_cidr) = (addr, cidr);
             }
         }
 
-        candidate_cidr.address()
+        Some(candidate_cidr.address())
     }
 }

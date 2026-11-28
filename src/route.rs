@@ -19,7 +19,6 @@ use crate::error::Full;
 use crate::storage::Vec;
 
 use crate::iface::IfaceHandle;
-use crate::stack::IfaceBinding;
 use crate::time::{Clock, Instant};
 use crate::wire::{IpAddr, IpCidr};
 #[cfg(feature = "ipv4")]
@@ -273,10 +272,8 @@ impl Routes {
     /// Look up the route for `addr`: the most specific matching prefix that has not
     /// expired.
     ///
-    /// A bound socket (`binding`) only considers routes that go out of its
-    /// interface. Without the `iface-bind` feature the binding is always
-    /// `Any` and the filter compiles out.
-    pub(crate) fn lookup(&self, binding: IfaceBinding, addr: &IpAddr) -> Option<&Route> {
+    /// Only routes through an eligible interface participate in longest-prefix matching.
+    pub(crate) fn lookup(&self, addr: &IpAddr, accepts: impl Fn(IfaceHandle) -> bool) -> Option<&Route> {
         assert!(addr.is_unicast());
 
         self.storage
@@ -288,12 +285,7 @@ impl Routes {
                 if !route.via_router.is_unicast() {
                     return false;
                 }
-                if let Some(iface) = binding.iface()
-                    && route.iface != iface
-                {
-                    return false;
-                }
-                route.cidr.contains_addr(addr)
+                route.cidr.contains_addr(addr) && accepts(route.iface)
             })
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
@@ -357,7 +349,7 @@ mod test {
     fn lookup(routes: &mut Routes, addr: Ipv6Addr, at_millis: u32) -> Option<(IpAddr, IfaceHandle)> {
         routes.remove_expired(&mut Clock::new(Instant::from_millis(at_millis)));
         routes
-            .lookup(IfaceBinding::Any, &addr.into())
+            .lookup(&addr.into(), |_| true)
             .map(|route| (route.via_router, route.iface))
     }
 
@@ -383,13 +375,13 @@ mod test {
 
         assert_eq!(
             routes
-                .lookup(IfaceBinding::Iface(IF_0), &ADDR_2A.into())
+                .lookup(&ADDR_2A.into(), |iface| iface == IF_0)
                 .map(|r| r.via_router),
             Some(ADDR_1A.into())
         );
         assert_eq!(
             routes
-                .lookup(IfaceBinding::Iface(IF_1), &ADDR_2A.into())
+                .lookup(&ADDR_2A.into(), |iface| iface == IF_1)
                 .map(|r| r.via_router),
             Some(ADDR_1B.into())
         );
@@ -406,8 +398,8 @@ mod test {
                 expires_at: None,
             })
             .unwrap();
-        assert!(routes2.lookup(IfaceBinding::Any, &ADDR_2A.into()).is_some());
-        assert!(routes2.lookup(IfaceBinding::Iface(IF_1), &ADDR_2A.into()).is_none());
+        assert!(routes2.lookup(&ADDR_2A.into(), |_| true).is_some());
+        assert!(routes2.lookup(&ADDR_2A.into(), |iface| iface == IF_1).is_none());
     }
 
     #[test]

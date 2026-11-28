@@ -1,0 +1,290 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -173,7 +173,6 @@
+     "raw-ip",
+     "tcp-reno",
+     "icmp-ping-reply",
+-    "xarxa?/packet-buf-count-64",
+     "xarxa?/iface-count-1",
+     "xarxa?/iface-addr-count-3",
+     "xarxa?/route-count-2",
+@@ -199,6 +198,7 @@
+ codesize = ["xarxa?/iface-addr-count-8", "xarxa?/iface-count-1"]
+ 
+ [dependencies]
++static_cell = "2.1"
+ # No `alloc` on any stack: there is no allocator in this firmware at all. Everything
+ # beyond the fixed features below — protocols, sockets, sizing — comes in through the
+ # feature forwarding above.
+--- a/lwip-sys/port/lwip_port.c
++++ b/lwip-sys/port/lwip_port.c
+@@ -1,3 +1,4 @@
++#include <string.h>
+ #include "lwip_port.h"
+ 
+ const ip_addr_t *lwipx_ip_any_type(void)
+--- a/src/bench_xarxa.rs
++++ b/src/bench_xarxa.rs
+@@ -28,7 +28,9 @@
+ 
+     // Benchmarks don't care about ISN/port unpredictability; a constant seed
+     // keeps runs reproducible. Real firmware should seed from the RNG peripheral.
+-    let mut stack = Stack::new(0x1234_5678_dead_beef);
++    static POOL: static_cell::ConstStaticCell<xarxa::StaticPool<1514, 64, 4>> =
++        static_cell::ConstStaticCell::new(xarxa::StaticPool::new());
++    let mut stack = Stack::new(POOL.take(), 0x1234_5678_dead_beef);
+     let iface = stack.add_iface_borrowed(&mut device).unwrap();
+     stack
+         .iface(iface)
+--- a/src/codesize/stack_xarxa.rs
++++ b/src/codesize/stack_xarxa.rs
+@@ -40,7 +40,9 @@
+ // `device` is lent to the stack, so it must outlive it: taking it `mut` in the
+ // signature rather than rebinding it in the body keeps it out of a local slot.
+ pub fn run(mut device: Ethernet<ETH_TX, ETH_RX>) -> ! {
+-    let mut stack = Stack::new(SEED);
++    static POOL: static_cell::ConstStaticCell<xarxa::StaticPool<1514, 16, 4>> =
++        static_cell::ConstStaticCell::new(xarxa::StaticPool::new());
++    let mut stack = Stack::new(POOL.take(), SEED);
+     let iface = stack.add_iface_borrowed(&mut device).unwrap();
+ 
+     // Static addresses and default routes, per enabled family.
+--- a/src/eth.rs
++++ b/src/eth.rs
+@@ -60,7 +60,7 @@
+ /// over [`Rings`]' static frame storage, which is what a normal application of either
+ /// does.
+ #[cfg(feature = "stack-xarxa")]
+-type Frame = xarxa::driver::PacketBuf;
++type Frame = xarxa::driver::DriverBuf;
+ 
+ /// Whether the PHY last reported the link up.
+ ///
+@@ -81,8 +81,6 @@
+     pub static RX_BAD: AtomicU32 = AtomicU32::new(0);
+     pub static TX_FRAMES: AtomicU32 = AtomicU32::new(0);
+     pub static TX_FULL: AtomicU32 = AtomicU32::new(0);
+-    /// Frames dropped on receive because the packet pool was empty (xarxa only).
+-    pub static RX_NOBUF: AtomicU32 = AtomicU32::new(0);
+ }
+ 
+ /// Storage for one frame, in [`Rings`].
+@@ -275,7 +273,7 @@
+         fence(Ordering::SeqCst);
+     }
+ 
+-    fn setup(&self, next: Option<&Self>, buf: &mut [u8]) {
++    fn setup(&self, next: Option<&Self>) {
+         self.rdes0.set(0);
+         self.rdes1.set(RXDESC_1_RCH);
+         self.rdes4.set(0);
+@@ -292,7 +290,6 @@
+             }
+         }
+ 
+-        self.set_ready(buf);
+     }
+ }
+ 
+@@ -457,6 +454,8 @@
+     /// replaced (xarxa), or static storage that is borrowed and reused (smoltcp, lwIP).
+     #[cfg(feature = "stack-xarxa")]
+     bufs: [Option<Frame>; N],
++    #[cfg(feature = "stack-xarxa")]
++    missing: usize,
+     #[cfg(any(feature = "stack-smoltcp", feature = "stack-lwip"))]
+     bufs: &'static mut [FrameStorage; N],
+     /// The custom pbuf wrapping each slot. A raw pointer rather than a reference because
+@@ -476,15 +475,16 @@
+         assert!(N > 1);
+ 
+         #[cfg(feature = "stack-xarxa")]
+-        let mut this = Self {
++        let this = Self {
+             desc,
+             bufs: [const { None }; N],
++            missing: N,
+             index: 0,
+         };
+         #[cfg(feature = "stack-smoltcp")]
+-        let mut this = Self { desc, bufs, index: 0 };
++        let this = Self { desc, bufs, index: 0 };
+         #[cfg(feature = "stack-lwip")]
+-        let mut this = Self {
++        let this = Self {
+             desc,
+             bufs,
+             pbufs: pbufs.as_mut_ptr(),
+@@ -492,31 +492,17 @@
+         };
+ 
+         for i in 0..N {
+-            #[cfg(feature = "stack-xarxa")]
++            let next = this.desc.get(i + 1);
++            this.desc[i].setup(next);
++            #[cfg(not(feature = "stack-xarxa"))]
+             {
+-                this.bufs[i] = Some(Frame::try_new().expect("packet pool too small for the RX ring"));
+-            }
+-            // Chain each descriptor to the next; the last one wraps via the ring bit.
+-            let next: Option<*const RDes> = (i + 1 < N).then(|| &this.desc[i + 1] as *const RDes);
+-            let storage = this.slot(i) as *mut [u8];
+-            // SAFETY: `next` and `storage` point into `this`, which owns both for as long
+-            // as the DMA can use them; the two borrows are of disjoint fields.
+-            unsafe {
+-                this.desc[i].setup(next.map(|p| &*p), &mut *storage);
++                this.desc[i].set_ready(&mut this.bufs[i].0);
+             }
+         }
+ 
+         ETH.ethernet_dma().dmardlar().write(|w| w.0 = this.desc.as_ptr() as u32);
+ 
+         this
+-    }
+-
+-    /// The storage of slot `i`, whichever kind of buffer this build uses.
+-    fn slot(&mut self, i: usize) -> &mut [u8] {
+-        #[cfg(feature = "stack-xarxa")]
+-        return self.bufs[i].as_mut().unwrap().storage_mut();
+-        #[cfg(any(feature = "stack-smoltcp", feature = "stack-lwip"))]
+-        return &mut self.bufs[i].0;
+     }
+ 
+     fn demand_poll(&self) {
+@@ -545,6 +531,10 @@
+         fence(Ordering::SeqCst);
+ 
+         loop {
++            #[cfg(feature = "stack-xarxa")]
++            if self.bufs[self.index].is_none() {
++                return None;
++            }
+             // On lwIP a slot whose pbuf is still out has a descriptor that is neither
+             // ours to read nor the DMA's to fill: it was handed up and has not been
+             // re-armed. The frames behind it wait, exactly as they would if the
+@@ -579,37 +569,40 @@
+         &self.bufs[self.index].0[..len]
+     }
+ 
+-    /// Re-arm the head descriptor with the buffer it already has, and advance.
++    /// Reuse a bad frame's buffer. With owned buffers, give it to the first
++    /// missing descriptor, which can precede this one when the pool is short.
+     fn recycle(&mut self) {
++        #[cfg(feature = "stack-xarxa")]
++        {
++            let buf = self.take();
++            self.give(buf);
++        }
++        #[cfg(not(feature = "stack-xarxa"))]
++        {
++            let i = self.index;
++            self.desc[i].set_ready(&mut self.bufs[i].0);
++            self.index = (i + 1) % N;
++            self.demand_poll();
++        }
++    }
++
++    /// The missing descriptors are contiguous and end immediately before
++    /// `index`. Removing the head extends the gap by one descriptor.
++    #[cfg(feature = "stack-xarxa")]
++    fn take(&mut self) -> Frame {
+         let i = self.index;
+-        let storage = self.slot(i) as *mut [u8];
+-        // SAFETY: `desc` and `bufs` are disjoint fields of `self`.
+-        unsafe { self.desc[i].set_ready(&mut *storage) };
+         self.index = (i + 1) % N;
++        self.missing += 1;
++        self.bufs[i].take().unwrap()
++    }
++
++    #[cfg(feature = "stack-xarxa")]
++    fn give(&mut self, mut buf: Frame) {
++        let i = (self.index + N - self.missing) % N;
++        self.desc[i].set_ready(buf.storage_mut());
++        self.bufs[i] = Some(buf);
++        self.missing -= 1;
+         self.demand_poll();
+-    }
+-
+-    /// Take the frame at the head of the ring, replacing it with a fresh buffer so the
+-    /// descriptor still has somewhere to receive into. This is the owned-buffer path.
+-    #[cfg(feature = "stack-xarxa")]
+-    fn take(&mut self, len: usize) -> Option<Frame> {
+-        let Some(mut fresh) = Frame::try_new() else {
+-            // Pool empty: the frame is dropped and the slot keeps the buffer it has,
+-            // which is what a driver does when it has nowhere to put a frame.
+-            stats::RX_NOBUF.fetch_add(1, Ordering::Relaxed);
+-            self.recycle();
+-            return None;
+-        };
+-        let i = self.index;
+-        let mut buf = self.bufs[i].take().unwrap();
+-        self.desc[i].set_ready(fresh.storage_mut());
+-        self.bufs[i] = Some(fresh);
+-        self.index = (i + 1) % N;
+-        self.demand_poll();
+-
+-        // The DMA wrote the frame at offset 0, so there is no headroom to skip.
+-        buf.set_len(len);
+-        Some(buf)
+     }
+ 
+     /// Wrap the frame at the head of the ring in a custom pbuf and advance.
+@@ -1021,7 +1014,7 @@
+             w.set_mr(reg);
+             w.set_mw(Mw::Read);
+             // HCLK is 180 MHz (see `rcc_config`), so divide by 102 for a ~1.8 MHz MDC.
+-            w.set_cr(Cr::Cr150168);
++            w.set_cr(Cr::Div102);
+             w.set_mb(MbProgress::Busy);
+         });
+         while mac.macmiiar().read().mb() == MbProgress::Busy {}
+@@ -1035,7 +1028,7 @@
+             w.set_pa(phy_addr);
+             w.set_mr(reg);
+             w.set_mw(Mw::Write);
+-            w.set_cr(Cr::Cr150168);
++            w.set_cr(Cr::Div102);
+             w.set_mb(MbProgress::Busy);
+         });
+         while mac.macmiiar().read().mb() == MbProgress::Busy {}
+@@ -1154,10 +1147,27 @@
+         }
+     }
+ 
+-    fn receive(&mut self) -> Option<xarxa::driver::PacketBuf> {
+-        self.poll_link();
++    fn rx_wanted(&mut self) -> xarxa::driver::RxWanted {
++        for (desc, buf) in self.tx.desc.iter().zip(self.tx.bufs.iter_mut()) {
++            if buf.is_some() && desc.available() {
++                *buf = None;
++            }
++        }
++        xarxa::driver::RxWanted {
++            count: self.rx.missing,
++            starved: self.rx.missing == RX,
++        }
++    }
++
++    fn rx_give(&mut self, buf: Frame) {
++        self.rx.give(buf);
++    }
++
++    fn receive(&mut self) -> Option<xarxa::driver::DriverBuf> {
+         let len = self.rx.peek()?;
+-        self.rx.take(len)
++        let mut buf = self.rx.take();
++        buf.set_len(len);
++        Some(buf)
+     }
+ 
+     fn can_transmit(&mut self) -> bool {
+@@ -1171,7 +1181,7 @@
+         available
+     }
+ 
+-    fn transmit(&mut self, buf: xarxa::driver::PacketBuf) -> Result<(), xarxa::driver::PacketBuf> {
++    fn transmit(&mut self, buf: xarxa::driver::DriverBuf) -> Result<(), xarxa::driver::DriverBuf> {
+         if !self.tx.available() {
+             // Cannot happen after `can_transmit`, which the stack asks first: a frame
+             // the stack sends without asking (a reply, a solicitation) is best-effort.

@@ -1,4 +1,4 @@
-//! Fragmentation of outgoing packets: IPv4 (feature `ipv4-fragmentation`) and
+//! Fragmentation of outgoing packets: IPv4, IPv6, and
 //! 6LoWPAN (feature `sixlowpan-fragmentation`).
 //!
 //! The packet is built whole first, then kept in the interface's [`Fragmenter`]
@@ -8,12 +8,12 @@
 //! pays one extra copy, on purpose: it is a fallback path.
 
 use crate::buffers::Buf;
-#[cfg(feature = "ipv4-fragmentation")]
+#[cfg(any(feature = "ipv4-fragmentation", feature = "ipv6-fragmentation"))]
 use crate::driver::DriverBuf;
 use crate::iface::IfaceState;
 #[cfg(feature = "ipv4-fragmentation")]
 use crate::rand::Rand;
-#[cfg(feature = "ipv4-fragmentation")]
+#[cfg(any(feature = "ipv4-fragmentation", feature = "ipv6-fragmentation"))]
 use crate::stack::TxResult;
 use crate::stack::{Blocked, StackInner};
 use crate::wire::*;
@@ -25,6 +25,10 @@ pub(crate) enum Fragmenter {
     /// An IPv4 packet larger than the interface's IP MTU.
     #[cfg(feature = "ipv4-fragmentation")]
     Ipv4(Ipv4Fragmenter),
+    /// An IPv6 packet larger than the interface's IP MTU.
+    #[cfg(feature = "ipv6-fragmentation")]
+    #[cfg_attr(not(any(feature = "medium-ip", feature = "medium-ethernet")), allow(dead_code))]
+    Ipv6(Ipv6Fragmenter),
     /// A compressed 6LoWPAN packet larger than an IEEE 802.15.4 frame.
     #[cfg(feature = "sixlowpan-fragmentation")]
     Sixlowpan(SixlowpanFragmenter),
@@ -41,6 +45,15 @@ pub(crate) struct Ipv4Fragmenter {
     pub ident: u16,
     /// The offset of the next fragment in the packet's payload.
     pub frag_offset: u16,
+}
+
+#[cfg(feature = "ipv6-fragmentation")]
+pub(crate) struct Ipv6Fragmenter {
+    buffer: Buf,
+    link_dst: HardwareAddress,
+    split: crate::ipv6_frag::Position,
+    ident: u32,
+    offset: usize,
 }
 
 #[cfg(feature = "sixlowpan-fragmentation")]
@@ -89,6 +102,8 @@ impl StackInner {
             // The packet's metadata rides on its first fragment.
             let first_meta = match &iface.fragmenter {
                 Fragmenter::Idle => return Ok(()),
+                #[cfg(feature = "ipv6-fragmentation")]
+                Fragmenter::Ipv6(frag) => (frag.offset == 0).then(|| frag.buffer.meta()),
                 #[cfg(feature = "ipv4-fragmentation")]
                 Fragmenter::Ipv4(frag) => (frag.frag_offset == 0).then(|| frag.buffer.meta()),
                 #[cfg(feature = "sixlowpan-fragmentation")]
@@ -110,6 +125,8 @@ impl StackInner {
             }
             match iface.fragmenter {
                 Fragmenter::Idle => {}
+                #[cfg(feature = "ipv6-fragmentation")]
+                Fragmenter::Ipv6(_) => self.dispatch_ipv6_frag(iface, tx_buffer),
                 #[cfg(feature = "ipv4-fragmentation")]
                 Fragmenter::Ipv4(_) => self.dispatch_ipv4_frag(iface, tx_buffer),
                 #[cfg(feature = "sixlowpan-fragmentation")]
@@ -253,5 +270,80 @@ impl IfaceState<'_> {
     /// The maximum IPv4 payload fragment size, aligned per spec.
     pub(crate) fn max_ipv4_fragment_size(&self, ip_header_len: usize) -> usize {
         max_ipv4_fragment_size(self.ip_mtu, ip_header_len)
+    }
+}
+
+#[cfg(feature = "ipv6-fragmentation")]
+#[cfg_attr(not(any(feature = "medium-ip", feature = "medium-ethernet")), allow(dead_code))]
+impl StackInner {
+    pub(crate) fn fragment_ipv6(
+        &mut self,
+        iface: &mut IfaceState<'_>,
+        link_dst: HardwareAddress,
+        buf: DriverBuf,
+    ) -> TxResult {
+        let buf = self.buffers.keep(buf).map_err(|buf| (Blocked::NoBuffer, buf))?;
+        self.fragment_ipv6_kept(iface, link_dst, buf);
+        Ok(())
+    }
+
+    pub(crate) fn fragment_ipv6_kept(&mut self, iface: &mut IfaceState<'_>, link_dst: HardwareAddress, buf: Buf) {
+        if buf.len().saturating_sub(IPV6_HEADER_LEN) > usize::from(u16::MAX) {
+            return;
+        }
+        let Ok(split) = crate::ipv6_frag::split(&buf) else {
+            return;
+        };
+        let size = iface.ip_mtu.saturating_sub(split.start + crate::ipv6_frag::HEADER_LEN) & !7;
+        if size == 0 || !iface.fragmenter.is_idle() {
+            return;
+        }
+        if !matches!(
+            crate::ipv6_frag::first_header(IpProtocol(buf[split.previous]), &buf[split.start..][..size]),
+            crate::ipv6_frag::FirstHeader::Complete | crate::ipv6_frag::FirstHeader::IcmpError
+        ) {
+            return;
+        }
+        iface.fragmenter = Fragmenter::Ipv6(Ipv6Fragmenter {
+            buffer: buf,
+            link_dst,
+            split,
+            ident: self.rand.rand_u32(),
+            offset: 0,
+        });
+        let _ = self.fragment_egress(iface);
+    }
+
+    fn dispatch_ipv6_frag(&mut self, iface: &mut IfaceState<'_>, mut buf: DriverBuf) {
+        let Fragmenter::Ipv6(frag) = &mut iface.fragmenter else {
+            return;
+        };
+        let pos = frag.split;
+        let head = pos.start + crate::ipv6_frag::HEADER_LEN;
+        let room = iface.ip_mtu - head;
+        let rest = &frag.buffer[pos.start + frag.offset..];
+        let more = rest.len() > room;
+        let len = if more { room & !7 } else { rest.len() };
+        buf.reserve(iface.ip_headroom);
+        buf.set_len(head + len);
+        buf[..pos.start].copy_from_slice(&frag.buffer[..pos.start]);
+        buf[4..6].copy_from_slice(&((head + len - IPV6_HEADER_LEN) as u16).to_be_bytes());
+        buf[pos.previous] = IpProtocol::Ipv6Frag.0;
+        buf[pos.start] = frag.buffer[pos.previous];
+        buf[pos.start + 1] = 0;
+        buf[pos.start + 2..pos.start + 4].copy_from_slice(&(frag.offset as u16 | u16::from(more)).to_be_bytes());
+        buf[pos.start + 4..head].copy_from_slice(&frag.ident.to_be_bytes());
+        buf[head..].copy_from_slice(&rest[..len]);
+        frag.offset += len;
+        let dst = frag.link_dst;
+        if !more {
+            iface.fragmenter = Fragmenter::Idle;
+        }
+        match dst {
+            #[cfg(feature = "medium-ethernet")]
+            HardwareAddress::Ethernet(addr) => self.transmit_ethernet(iface, addr, buf, EthernetProtocol::Ipv6),
+            #[allow(unreachable_patterns)]
+            _ => self.transmit_raw(iface, buf),
+        }
     }
 }

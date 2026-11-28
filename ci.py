@@ -64,6 +64,17 @@ EXTRAS = [
     "icmp-ping-reply",
     "async,icmp-errors",
     "iface-bind",
+    "any-ip",
+    "threaded",
+    "socket-hashmap",
+    "tcp-segmentation-offload",
+    "tx-scatter-gather",
+    "tx-scatter-gather,defmt",
+    "rdnss",
+    "ipv6-dad",
+    "ipv6-fragmentation",
+    "ipv6-reassembly",
+    "rdnss,dns",
     "iface-bind,defmt",
     "packetmeta-id",
     "packetmeta-timestamp",
@@ -103,7 +114,7 @@ EXTRAS = [
 FULL = (
     "medium-ethernet,medium-ip,medium-ieee802154,ipv4,ipv6,raw-ethernet,raw-ip,udp,tcp,tcp-listener,"
     "std,log,async,icmp-errors,icmp-ping-reply,iface-bind,multicast,slaac,dhcpv4,dhcpv4-options,dhcpv4-server,"
-    "dns,mdns,packetmeta-timestamp,tcp-timestamps,tcp-sack,ipv4-fragmentation,ipv4-reassembly,"
+    "dns,mdns,rdnss,any-ip,ipv6-dad,ipv6-fragmentation,ipv6-reassembly,packetmeta-timestamp,tcp-timestamps,tcp-sack,ipv4-fragmentation,ipv4-reassembly,"
     "sixlowpan-fragmentation,sixlowpan-reassembly,loopback,serde"
 )
 
@@ -174,6 +185,11 @@ def collect():
         for extra in EXTRAS:
             cmds.check(join(EXTRAS_BASE, extra, alloc))
 
+    for medium in ("medium-ethernet", "medium-ip", "medium-ieee802154"):
+        for proto in ("ipv4", "ipv6"):
+            for socket in ("udp", "tcp"):
+                cmds.check(join(medium, proto, socket, "tx-scatter-gather"))
+
     for medium in MEDIA:
         for proto in PROTOS:
             for socket in SOCKETS:
@@ -215,7 +231,7 @@ def collect():
     # two are mutually exclusive, so this is the default set with one swapped for
     # the other. (Without either feature TCP does no congestion control at all,
     # and the tests that exercise a congestion window are gated on `tcp-reno`.)
-    cmds.test(join("alloc", FULL, "tcp-reno"), lib=False)
+    cmds.test(join("alloc,threaded,socket-hashmap,tcp-segmentation-offload,tx-scatter-gather", FULL, "tcp-reno"), lib=False)
     cmds.raw(["build", "--examples"])
 
     return cmds.all()

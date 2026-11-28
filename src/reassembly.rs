@@ -1,5 +1,5 @@
 //! Reassembly of incoming fragments: IPv4 (feature `ipv4-reassembly`) and
-//! 6LoWPAN (feature `sixlowpan-reassembly`).
+//! IPv6 (feature `ipv6-reassembly`), and 6LoWPAN (feature `sixlowpan-reassembly`).
 //!
 //! The fragments of one datagram are copied into a `DriverBuf` taken from the
 //! pool, at their offsets, and the buffer is handed up the stack whole once the
@@ -38,6 +38,7 @@ impl core::error::Error for AssemblerError {}
 const REASSEMBLY_MIN_AGE: Duration = Duration::from_secs(1);
 
 /// A fragment of a datagram, for [`PacketAssemblerSet::add`].
+#[cfg(any(test, feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
 pub(crate) struct Fragment<'a, K> {
     /// The datagram it belongs to.
     pub key: K,
@@ -68,6 +69,23 @@ pub struct PacketAssembler<K> {
     assembler: Assembler,
     total_size: Option<usize>,
     expires_at: Instant,
+    // The offset-zero fragment supplies the per-fragment headers. They are
+    // saved in the reassembly buffer's headroom, even if it arrives last.
+    #[cfg(feature = "ipv6-reassembly")]
+    ipv6: Ipv6Assembly,
+}
+
+#[cfg(feature = "ipv6-reassembly")]
+#[derive(Debug, Copy, Clone)]
+enum Ipv6Assembly {
+    MissingFirst,
+    First {
+        prefix: usize,
+        previous: usize,
+        header: [u8; 8],
+        reply: bool,
+    },
+    Overlapped,
 }
 
 impl<K> PacketAssembler<K> {
@@ -80,6 +98,8 @@ impl<K> PacketAssembler<K> {
             assembler: Assembler::new(),
             total_size: None,
             expires_at: Instant::ZERO,
+            #[cfg(feature = "ipv6-reassembly")]
+            ipv6: Ipv6Assembly::MissingFirst,
         }
     }
 
@@ -89,6 +109,10 @@ impl<K> PacketAssembler<K> {
         self.assembler.clear();
         self.total_size = None;
         self.expires_at = Instant::ZERO;
+        #[cfg(feature = "ipv6-reassembly")]
+        {
+            self.ipv6 = Ipv6Assembly::MissingFirst;
+        }
     }
 
     /// The buffer the fragments are assembled into, taken from the pool on first use.
@@ -106,10 +130,17 @@ impl<K> PacketAssembler<K> {
     /// - `AssemblerError`: if the packet can't be completed anymore: the
     ///   fragment disagrees on its total size, or puts data past it, or leaves
     ///   more holes than can be tracked, or no packet buffer is free.
-    fn add(&mut self, buffers: &Buffers, frag: &Fragment<'_, K>) -> Result<(), AssemblerError> {
-        let len = frag.data.len();
-        let end = frag.offset + len;
-        if let Some(total_size) = frag.total_size {
+    fn add(
+        &mut self,
+        buffers: &Buffers,
+        offset: usize,
+        data: &[u8],
+        total_size: Option<usize>,
+        restart_on_overlap: bool,
+    ) -> Result<(), AssemblerError> {
+        let len = data.len();
+        let end = offset + len;
+        if let Some(total_size) = total_size {
             if self.total_size.is_some_and(|old_size| old_size != total_size) {
                 return Err(AssemblerError);
             }
@@ -122,11 +153,11 @@ impl<K> PacketAssembler<K> {
             }
         }
 
-        if frag.restart_on_overlap {
+        if restart_on_overlap {
             let overlap: usize = self
                 .assembler
                 .iter_data()
-                .map(|(start, data_end)| data_end.min(end).saturating_sub(start.max(frag.offset)))
+                .map(|(start, data_end)| data_end.min(end).saturating_sub(start.max(offset)))
                 .sum();
             if overlap == len {
                 // All of it is in already: a duplicate. One cut differently looks
@@ -140,20 +171,20 @@ impl<K> PacketAssembler<K> {
         }
 
         let buffer = self.buffer(buffers)?;
-        if buffer.capacity() < end {
+        if buffer.len() + buffer.tailroom() < end {
             return Err(AssemblerError);
         }
 
-        self.assembler.add(frag.offset, len).map_err(|_| AssemblerError)?;
+        self.assembler.add(offset, len).map_err(|_| AssemblerError)?;
 
         // NOTE(unwrap): allocated just above.
         let buffer = unwrap!(self.buffer.as_mut());
         if buffer.len() < end {
             buffer.set_len(end);
         }
-        buffer[frag.offset..][..len].copy_from_slice(frag.data);
+        buffer[offset..][..len].copy_from_slice(data);
 
-        debug!("frag assembler: receiving {} octets at offset {}", len, frag.offset);
+        debug!("frag assembler: receiving {} octets at offset {}", len, offset);
 
         Ok(())
     }
@@ -190,6 +221,7 @@ pub struct PacketAssemblerSet<K: Eq + Copy> {
     assemblers: [PacketAssembler<K>; REASSEMBLY_BUFFER_COUNT],
     /// The datagram reassembled last. A late duplicate of one of its fragments
     /// would start a reassembly that can't complete, so it is dropped.
+    #[cfg(any(test, feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
     last_completed: Option<K>,
 }
 
@@ -198,6 +230,7 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
     pub fn new() -> Self {
         Self {
             assemblers: [const { PacketAssembler::new() }; REASSEMBLY_BUFFER_COUNT],
+            #[cfg(any(test, feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
             last_completed: None,
         }
     }
@@ -208,6 +241,7 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
     /// Returns the whole datagram, in a buffer from `buffers`, once its last
     /// fragment is in. A fragment that makes its datagram impossible to
     /// complete is dropped, along with the datagram's slot, if it has one.
+    #[cfg(any(test, feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
     pub(crate) fn add(
         &mut self,
         buffers: &Buffers,
@@ -232,7 +266,13 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
             debug!("No available packet assembler for fragmented packet");
             return None;
         };
-        if let Err(e) = slot.add(buffers, &frag) {
+        if let Err(e) = slot.add(
+            buffers,
+            frag.offset,
+            frag.data,
+            frag.total_size,
+            frag.restart_on_overlap,
+        ) {
             debug!("fragmentation error: {:?}", e);
             slot.reset();
             return None;
@@ -254,6 +294,10 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
             None => {
                 let mut oldest: Option<usize> = None;
                 for (i, slot) in self.assemblers.iter().enumerate() {
+                    #[cfg(feature = "ipv6-reassembly")]
+                    if matches!(slot.ipv6, Ipv6Assembly::Overlapped) && now < slot.expires_at {
+                        continue;
+                    }
                     if oldest.is_none_or(|oldest| slot.expires_at < self.assemblers[oldest].expires_at) {
                         oldest = Some(i);
                     }
@@ -312,6 +356,8 @@ impl Ipv4FragKey {
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum FragKey {
+    #[cfg(feature = "ipv6-reassembly")]
+    Ipv6(crate::iface::IfaceHandle, Ipv6Addr, Ipv6Addr, u32),
     #[cfg(feature = "ipv4-reassembly")]
     Ipv4(Ipv4FragKey),
     #[cfg(feature = "sixlowpan-reassembly")]
@@ -336,7 +382,7 @@ impl FragmentsBuffer {
 impl Stack<'_> {
     /// Get the packet reassembly timeout.
     ///
-    /// This is how long the fragments of an incoming IPv4 or 6LoWPAN packet are
+    /// This is how long the fragments of an incoming IP or 6LoWPAN packet are
     /// kept while waiting for the rest of it. The default is 60 seconds.
     pub fn reassembly_timeout(&self) -> Duration {
         self.fragments.reassembly_timeout
@@ -344,10 +390,206 @@ impl Stack<'_> {
 
     /// Set the packet reassembly timeout.
     ///
-    /// Fragments of an incoming IPv4 or 6LoWPAN packet that is not complete by
+    /// Fragments of an incoming IP or 6LoWPAN packet that is not complete by
     /// then are dropped, and the packet buffer they were kept in is freed.
     pub fn set_reassembly_timeout(&mut self, timeout: Duration) {
         self.fragments.reassembly_timeout = timeout;
+    }
+
+    #[cfg(feature = "ipv6-reassembly")]
+    pub(crate) fn clear_ipv6_fragments(fragments: &mut FragmentsBuffer, iface: crate::iface::IfaceHandle) {
+        for slot in &mut fragments.assembler.assemblers {
+            if matches!(slot.key, Some(FragKey::Ipv6(handle, ..)) if handle == iface) {
+                slot.reset();
+            }
+        }
+    }
+
+    /// Quote the first fragment on timeout, using the same buffer that held
+    /// the partial datagram. Overlaps and multicast receive no error.
+    #[cfg(feature = "ipv6-reassembly")]
+    pub(crate) fn expire_ipv6_fragments(&mut self, clock: &mut Clock) {
+        use crate::stack::{DstKind, IngressInfo, LinkDst};
+        for i in 0..self.fragments.assembler.assemblers.len() {
+            let slot = &mut self.fragments.assembler.assemblers[i];
+            let Some(FragKey::Ipv6(iface, ..)) = slot.key else {
+                continue;
+            };
+            if !clock.expired(slot.expires_at) {
+                continue;
+            }
+            let first = slot.ipv6;
+            let buffer = slot.buffer.take();
+            slot.reset();
+            if let (
+                Ipv6Assembly::First {
+                    prefix,
+                    header,
+                    reply: true,
+                    ..
+                },
+                Some(mut buf),
+            ) = (first, buffer)
+            {
+                buf.push_front(prefix);
+                let len = IPV6_HEADER_LEN + usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+                buf.set_len(len);
+                buf.copy_within(prefix..len - 8, prefix + 8);
+                buf[prefix..prefix + 8].copy_from_slice(&header);
+                let info = IngressInfo {
+                    iface,
+                    dst: DstKind::Unicast,
+                    link_dst: LinkDst::Unicast,
+                };
+                self.transmit_icmpv6_error(
+                    info,
+                    buf.into_driver_buf(),
+                    Icmpv6Message::TimeExceeded,
+                    Icmpv6TimeExceeded::FragReassemExceeded.into(),
+                    0,
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Remove an atomic fragment header, or assemble a fragmented datagram.
+    /// Called after the IPv6 source and destination have passed ingress checks.
+    #[cfg(feature = "ipv6-reassembly")]
+    pub(crate) fn reassemble_ipv6(
+        &mut self,
+        info: crate::stack::IngressInfo,
+        mut buf: DriverBuf,
+        pos: crate::ipv6_frag::Position,
+        now: Instant,
+    ) -> Option<DriverBuf> {
+        let head = pos.start + crate::ipv6_frag::HEADER_LEN;
+        let header: [u8; 8] = buf.get(pos.start..head)?.try_into().ok()?;
+        let next = IpProtocol(header[0]);
+        let bits = u16::from_be_bytes([header[2], header[3]]);
+        let offset = usize::from(bits & !7);
+        let more = bits & 1 != 0;
+        let id = u32::from_be_bytes(header[4..8].try_into().ok()?);
+        use crate::ipv6_frag::FirstHeader;
+        let first = if offset == 0 {
+            crate::ipv6_frag::first_header(next, &buf[head..])
+        } else {
+            FirstHeader::Complete
+        };
+        if first == FirstHeader::NeighborDiscovery {
+            return None;
+        }
+        if first == FirstHeader::Incomplete {
+            self.transmit_icmpv6_error(
+                info,
+                buf,
+                Icmpv6Message::ParamProblem,
+                Icmpv6ParamProblem::IncompleteHeaderChain.into(),
+                0,
+                false,
+            );
+            return None;
+        }
+        if offset == 0 && !more {
+            // RFC 6946: atomic fragments never touch a reassembly queue.
+            buf.copy_within(head.., pos.start);
+            let len = buf.len() - crate::ipv6_frag::HEADER_LEN;
+            buf.set_len(len);
+            buf[pos.previous] = next.0;
+            buf[4..6].copy_from_slice(&((len - IPV6_HEADER_LEN) as u16).to_be_bytes());
+            return Some(buf);
+        }
+
+        let len = buf.len() - head;
+        let end = offset + len;
+        if more && !len.is_multiple_of(8) || end + pos.start - IPV6_HEADER_LEN > u16::MAX as usize {
+            if first != FirstHeader::IcmpError && (offset == 0 || next != IpProtocol::Icmpv6) {
+                let pointer = if more && !len.is_multiple_of(8) {
+                    4
+                } else {
+                    (pos.start + 2) as u32
+                };
+                self.transmit_icmpv6_error(
+                    info,
+                    buf,
+                    Icmpv6Message::ParamProblem,
+                    Icmpv6ParamProblem::ErroneousHdrField.into(),
+                    pointer,
+                    false,
+                );
+            }
+            return None;
+        }
+        if len == 0 {
+            return None;
+        }
+        let ip = Ipv6Packet::new_unchecked(&mut buf);
+        let key = FragKey::Ipv6(info.iface, ip.src_addr(), ip.dst_addr(), id);
+        let set = &mut self.fragments.assembler;
+        let timeout = self.fragments.reassembly_timeout.min(Duration::from_secs(60));
+        let slot = set.slot(key, now, timeout)?;
+        // Keep an overlapped datagram's key until timeout, but release its
+        // buffer immediately. Further fragments cannot revive it (RFC 5722).
+        if matches!(slot.ipv6, Ipv6Assembly::Overlapped) {
+            return None;
+        }
+        if slot
+            .assembler
+            .iter_data()
+            .any(|(left, right)| left < end && offset < right)
+        {
+            slot.ipv6 = Ipv6Assembly::Overlapped;
+            slot.buffer = None;
+            return None;
+        }
+        if offset == 0 {
+            let Ok(out) = slot.buffer(&self.inner.buffers) else {
+                slot.reset();
+                return None;
+            };
+            if !out.ensure_headroom(pos.start) {
+                slot.reset();
+                return None;
+            }
+            out.push_front(pos.start);
+            out[..pos.start].copy_from_slice(&buf[..pos.start]);
+            out.pull_front(pos.start);
+            out.set_meta(buf.meta());
+            slot.ipv6 = Ipv6Assembly::First {
+                prefix: pos.start,
+                previous: pos.previous,
+                header,
+                reply: info.is_unicast() && first == FirstHeader::Complete,
+            };
+        }
+        let first = slot.ipv6;
+        let prefix = match first {
+            Ipv6Assembly::First { prefix, .. } => prefix,
+            _ => 0,
+        };
+        let datagram_end = end.max(slot.assembler.iter_data().last().map_or(0, |(_, right)| right));
+        if datagram_end > self.inner.buf_capacity.saturating_sub(prefix)
+            || datagram_end + prefix.saturating_sub(IPV6_HEADER_LEN) > u16::MAX as usize
+        {
+            slot.reset();
+            return None;
+        }
+        if slot
+            .add(&self.inner.buffers, offset, &buf[head..], (!more).then_some(end), false)
+            .is_err()
+        {
+            slot.reset();
+            return None;
+        }
+        let mut packet = slot.assemble(&self.inner.buffers)?;
+        packet.push_front(prefix);
+        let Ipv6Assembly::First { previous, header, .. } = first else {
+            return None;
+        };
+        packet[previous] = header[0];
+        let len = packet.len() - IPV6_HEADER_LEN;
+        packet[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+        Some(packet)
     }
 
     /// Add an IPv4 fragment to the packet it belongs to.

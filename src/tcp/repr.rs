@@ -33,6 +33,9 @@ pub(crate) struct TcpRepr<'a> {
     pub max_seg_size: Option<u16>,
     #[cfg(feature = "tcp-sack")]
     pub sack_permitted: bool,
+    /// Borrow the incoming blocks from the checked options until ingress finishes.
+    #[cfg(feature = "tcp-sack")]
+    pub received_sack: &'a [u8],
     #[cfg(feature = "tcp-sack")]
     pub sack_ranges: [Option<(u32, u32)>; 3],
     #[cfg(feature = "tcp-timestamps")]
@@ -101,6 +104,8 @@ impl<'a> TcpRepr<'a> {
         let mut options = packet.options();
         #[cfg(feature = "tcp-sack")]
         let mut sack_permitted = false;
+        #[cfg(feature = "tcp-sack")]
+        let mut received_sack = &[][..];
         #[cfg(feature = "tcp-timestamps")]
         let mut timestamp = None;
         while !options.is_empty() {
@@ -129,6 +134,8 @@ impl<'a> TcpRepr<'a> {
                 }
                 #[cfg(feature = "tcp-sack")]
                 TcpOption::SackPermitted => sack_permitted = true,
+                #[cfg(feature = "tcp-sack")]
+                TcpOption::SackRange(blocks) => received_sack = blocks,
                 #[cfg(feature = "tcp-timestamps")]
                 TcpOption::TimeStamp { tsval, tsecr } => {
                     timestamp = Some(TcpTimestampRepr::new(tsval, tsecr));
@@ -149,13 +156,14 @@ impl<'a> TcpRepr<'a> {
             max_seg_size,
             #[cfg(feature = "tcp-sack")]
             sack_permitted,
-            // The socket only sends SACK blocks. It doesn't act on the ones it receives.
             #[cfg(feature = "tcp-sack")]
             sack_ranges: [None, None, None],
             #[cfg(feature = "tcp-timestamps")]
             timestamp,
             payload: packet.payload(),
             payload2: &[],
+            #[cfg(feature = "tcp-sack")]
+            received_sack,
         })
     }
 
@@ -213,6 +221,18 @@ impl<'a> TcpRepr<'a> {
         dst_addr: &IpAddr,
         checksum_caps: &ChecksumCapabilities,
     ) {
+        self.emit_header(packet);
+        let payload = packet.payload_mut();
+        payload[..self.payload.len()].copy_from_slice(self.payload);
+        payload[self.payload.len()..].copy_from_slice(self.payload2);
+        if !checksum_caps.tcp.tx {
+            packet.fill_checksum(src_addr, dst_addr)
+        } else {
+            packet.set_checksum(0);
+        }
+    }
+
+    pub(crate) fn emit_header(&self, packet: &mut TcpPacket<'_>) {
         packet.set_src_port(self.src_port);
         packet.set_dst_port(self.dst_port);
         packet.set_seq_number(self.seq_number);
@@ -265,14 +285,6 @@ impl<'a> TcpRepr<'a> {
             options.fill(OPT_END);
         }
         packet.set_urgent_at(0);
-        let payload = packet.payload_mut();
-        payload[..self.payload.len()].copy_from_slice(self.payload);
-        payload[self.payload.len()..].copy_from_slice(self.payload2);
-        if !checksum_caps.tcp.tx {
-            packet.fill_checksum(src_addr, dst_addr)
-        } else {
-            packet.set_checksum(0);
-        }
     }
 
     /// Return the length of the segment, in terms of sequence space.
@@ -337,6 +349,8 @@ mod test {
             timestamp: None,
             payload: &PAYLOAD_BYTES,
             payload2: &[],
+            #[cfg(feature = "tcp-sack")]
+            received_sack: &[],
         }
     }
 
@@ -405,6 +419,21 @@ mod test {
                 0x00, 0x00, // end of list padding
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "tcp-sack")]
+    fn parse_four_sack_blocks() {
+        let mut bytes = [0; 56];
+        let mut packet = TcpPacket::new_unchecked(&mut bytes);
+        packet.set_src_port(1234);
+        packet.set_dst_port(4321);
+        packet.set_header_len(56);
+        packet.set_ack(true);
+        let blocks = [0x55; 32];
+        TcpOption::SackRange(&blocks).emit(packet.options_mut());
+        let repr = TcpRepr::parse(&packet, &SRC_ADDR.into(), &DST_ADDR.into()).unwrap();
+        assert_eq!(repr.received_sack, blocks);
     }
 
     #[test]

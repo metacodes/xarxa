@@ -1,0 +1,191 @@
+{
+ "lwip/bare": {
+  "features": [
+   "ipv4",
+   "udp"
+  ],
+  "flash": 16956,
+  "static_ram": 74024
+ },
+ "lwip/client": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly"
+  ],
+  "flash": 38648,
+  "static_ram": 77752
+ },
+ "lwip/full": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly",
+   "ipv6",
+   "slaac",
+   "mdns",
+   "multicast",
+   "ipv4-fragmentation",
+   "raw-ip"
+  ],
+  "flash": 58624,
+  "static_ram": 80740
+ },
+ "lwip/tcp": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno"
+  ],
+  "flash": 29764,
+  "static_ram": 76256
+ },
+ "smoltcp/bare": {
+  "features": [
+   "ipv4",
+   "udp"
+  ],
+  "flash": 16836,
+  "static_ram": 19280
+ },
+ "smoltcp/client": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly"
+  ],
+  "flash": 43376,
+  "static_ram": 25728
+ },
+ "smoltcp/full": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly",
+   "ipv6",
+   "slaac",
+   "mdns",
+   "multicast",
+   "ipv4-fragmentation",
+   "raw-ip"
+  ],
+  "flash": 71996,
+  "static_ram": 31208
+ },
+ "smoltcp/tcp": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno"
+  ],
+  "flash": 29464,
+  "static_ram": 25424
+ },
+ "xarxa/bare": {
+  "features": [
+   "ipv4",
+   "udp"
+  ],
+  "flash": 16816,
+  "static_ram": 26056
+ },
+ "xarxa/client": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly"
+  ],
+  "flash": 36280,
+  "static_ram": 30152
+ },
+ "xarxa/full": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly",
+   "ipv6",
+   "slaac",
+   "mdns",
+   "multicast",
+   "ipv4-fragmentation",
+   "raw-ip"
+  ],
+  "flash": 57380,
+  "static_ram": 30152
+ },
+ "xarxa/full-sack-ipv6-fragments": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno",
+   "dhcpv4",
+   "dns",
+   "icmp-ping-reply",
+   "ipv4-reassembly",
+   "ipv6",
+   "slaac",
+   "mdns",
+   "multicast",
+   "ipv4-fragmentation",
+   "raw-ip",
+   "tcp-sack",
+   "xarxa/ipv6-fragmentation",
+   "xarxa/ipv6-reassembly"
+  ],
+  "flash": 63068,
+  "static_ram": 30152
+ },
+ "xarxa/tcp": {
+  "features": [
+   "ipv4",
+   "udp",
+   "tcp",
+   "tcp-listener",
+   "tcp-reno"
+  ],
+  "flash": 27752,
+  "static_ram": 30152
+ }
+}

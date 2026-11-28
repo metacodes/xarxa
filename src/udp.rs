@@ -23,7 +23,7 @@ use crate::stack::TxWait;
 use crate::stack::{
     Blocked, EgressRoute, IfaceBinding, IngressInfo, Stack, TxContext, addr_score, alloc_ephemeral_port,
 };
-use crate::storage::Slab;
+use crate::storage::SocketSlab as Slab;
 #[cfg(feature = "async")]
 use crate::waker::WakerRegistration;
 #[cfg(feature = "ipv4")]
@@ -220,6 +220,27 @@ pub(crate) struct UdpSocketState {
     pub(crate) tx_wait: TxWait,
 }
 
+#[cfg(feature = "socket-hashmap")]
+impl crate::storage::socket_index::Indexed for UdpSocketState {
+    type Key = (
+        crate::storage::socket_index::FlowScope,
+        ListenSocketAddr,
+        ListenSocketAddr,
+    );
+    #[cfg(all(feature = "iface-bind", feature = "icmp-errors"))]
+    fn unscoped(key: Self::Key) -> Option<Self::Key> {
+        use crate::storage::socket_index::FlowScope;
+        matches!(key.0, FlowScope::Bound(Some(_))).then_some((FlowScope::All, key.1, key.2))
+    }
+    fn key(&self) -> Option<Self::Key> {
+        (self.local.port != 0).then_some((
+            crate::storage::socket_index::FlowScope::Bound(self.binding.iface()),
+            self.local,
+            self.remote,
+        ))
+    }
+}
+
 impl UdpSocketState {
     /// Create an unbound UDP socket.
     pub(crate) fn new() -> UdpSocketState {
@@ -352,12 +373,16 @@ fn parse_datagram(buf: &mut DriverBuf) -> (UdpMetadata, Range<usize>) {
                 let packet = Ipv6Packet::new_unchecked(&mut buf[..]);
                 let src_addr = packet.src_addr();
                 let dst_addr = packet.dst_addr();
-                let next_header = packet.next_header();
+                let mut next_header = packet.next_header();
                 let mut header_len = IPV6_HEADER_LEN;
-                if next_header == IpProtocol::HopByHop {
-                    let ext = Ipv6ExtHeader::new_checked(&buf[IPV6_HEADER_LEN..])
-                        .expect("queued packet was validated on ingress");
+                while next_header == IpProtocol::HopByHop
+                    || cfg!(feature = "ipv6-reassembly")
+                        && matches!(next_header, IpProtocol::Ipv6Opts | IpProtocol::Ipv6Route)
+                {
+                    let ext =
+                        Ipv6ExtHeader::new_checked(&buf[header_len..]).expect("queued packet was validated on ingress");
                     header_len += ext.header_len();
+                    next_header = ext.next_header();
                 }
                 (src_addr.into(), dst_addr.into(), header_len)
             }
@@ -554,7 +579,7 @@ impl UdpSocket<'_, '_> {
         // rather than a filter, and saying so here beats a socket that silently
         // receives nothing and fails every send.
         if let Some(addr) = local.concrete_addr()
-            && !self.tx.is_bindable_addr(&addr)
+            && !self.tx.is_bindable_addr(&addr, self.inner().binding)
         {
             return Err(BindError::Unaddressable);
         }
@@ -580,6 +605,18 @@ impl UdpSocket<'_, '_> {
         // of the identity: same-tuple sockets bound to different interfaces
         // coexist, and a packet arrives on exactly one interface.
         let (sockets, index) = (&self.sockets, self.index);
+        #[cfg(feature = "socket-hashmap")]
+        let in_use = |local: ListenSocketAddr| {
+            sockets.contains_other(
+                (
+                    crate::storage::socket_index::FlowScope::Bound(binding.iface()),
+                    local,
+                    remote,
+                ),
+                index,
+            )
+        };
+        #[cfg(not(feature = "socket-hashmap"))]
         let in_use = |local: ListenSocketAddr| {
             sockets
                 .iter()
@@ -604,6 +641,8 @@ impl UdpSocket<'_, '_> {
             state.rx_waker.wake();
             state.tx_waker.wake();
         }
+        #[cfg(feature = "socket-hashmap")]
+        self.sockets.refresh(self.index);
         Ok(())
     }
 
@@ -624,6 +663,8 @@ impl UdpSocket<'_, '_> {
             state.rx_waker.wake();
             state.tx_waker.wake();
         }
+        #[cfg(feature = "socket-hashmap")]
+        self.sockets.refresh(self.index);
     }
 
     /// Check whether the socket is open (bound to a port).
@@ -792,8 +833,39 @@ impl UdpSocket<'_, '_> {
 
     /// [`send_slice`](Self::send_slice), with the metadata converted, so that
     /// only the conversion is compiled per metadata type.
-    fn send_slice_meta(&mut self, data: &[u8], meta: UdpMetadata) -> Result<(), SendError> {
-        self.send_with(data.len(), meta, |buf| {
+    fn send_slice_meta(&mut self, data: &[u8], mut meta: UdpMetadata) -> Result<(), SendError> {
+        let egress = self.route_datagram(&mut meta)?;
+        #[cfg(feature = "tx-scatter-gather")]
+        let mut egress = egress;
+        #[cfg(feature = "tx-scatter-gather")]
+        {
+            egress.route.vectored =
+                self.tx
+                    .vectored_prefix(&egress.route, egress.src.addr, egress.dst.addr, IpProtocol::Udp);
+        }
+        #[cfg(feature = "tx-scatter-gather")]
+        if let Some(result) = self.tx.transmit_vectored(
+            &egress.route,
+            egress.src.addr,
+            egress.dst.addr,
+            egress.hop_limit,
+            crate::stack::vectored::Transport::Udp {
+                src: egress.src.port,
+                dst: egress.dst.port,
+                data,
+                meta: meta.meta,
+            },
+        ) {
+            #[cfg(feature = "async")]
+            {
+                self.inner_mut().tx_wait = match result {
+                    Ok(()) => TxWait::None,
+                    Err(blocked) => TxWait::blocked(blocked, &egress.route),
+                };
+            }
+            return result.map_err(SendError::from_blocked);
+        }
+        self.send_routed(egress, meta.meta, data.len(), |buf| {
             buf.copy_from_slice(data);
             data.len()
         })
@@ -841,11 +913,9 @@ impl UdpSocket<'_, '_> {
         meta: impl Into<UdpMetadata>,
         f: impl FnOnce(&mut [u8]) -> usize,
     ) -> Result<(), SendError> {
-        let (mut buf, egress) = self.prepare_datagram(max_size, meta.into())?;
-        let size = f(&mut buf);
-        assert!(size <= max_size);
-        buf.set_len(size);
-        self.transmit_datagram(egress, buf).map_err(|(err, _)| err)
+        let mut meta = meta.into();
+        let egress = self.route_datagram(&mut meta)?;
+        self.send_routed(egress, meta.meta, max_size, f)
     }
 
     /// Allocate an empty UDP payload buffer with headroom for the headers.
@@ -916,58 +986,49 @@ impl UdpSocket<'_, '_> {
     /// with the metadata converted, so that only the conversion is compiled per
     /// metadata type.
     fn send_meta(&mut self, mut buf: DriverBuf, mut meta: UdpMetadata) -> Result<(), (SendError, DriverBuf)> {
-        let (route, src, hop_limit) = match self.route_datagram(&mut meta) {
-            Ok(routed) => routed,
+        let egress = match self.route_datagram(&mut meta) {
+            Ok(egress) => egress,
             Err(err) => return Err((err, buf)),
         };
-        if !buf.ensure_headroom(send_headroom(route.ip_headroom, meta.remote_addr.addr.version())) {
+        if !buf.ensure_headroom(send_headroom(egress.route.ip_headroom, egress.dst.addr.version())) {
             return Err((SendError::BufferFull, buf));
         }
         let old_meta = buf.meta();
         buf.set_meta(meta.meta);
-        let egress = DatagramEgress {
-            route,
-            src,
-            dst: meta.remote_addr,
-            hop_limit,
-        };
         self.transmit_datagram(egress, buf).map_err(|(err, mut buf)| {
             buf.set_meta(old_meta);
             (err, buf)
         })
     }
 
-    /// Check and route a datagram to send, and allocate its packet buffer, with
-    /// headroom for the headers below and `max_size` bytes for the payload.
-    fn prepare_datagram(
+    /// Build a datagram in a pool buffer for an already selected route.
+    fn send_routed(
         &mut self,
+        egress: DatagramEgress,
+        meta: PacketMeta,
         max_size: usize,
-        mut meta: UdpMetadata,
-    ) -> Result<(DriverBuf, DatagramEgress), SendError> {
-        let (route, src, hop_limit) = self.route_datagram(&mut meta)?;
-        let headroom = send_headroom(route.ip_headroom, meta.remote_addr.addr.version());
+        f: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Result<(), SendError> {
+        let headroom = send_headroom(egress.route.ip_headroom, egress.dst.addr.version());
         let Some(mut buf) = self.tx.inner.buffers.alloc() else {
             return Err(SendError::NoBuffer);
         };
         if max_size > buf.capacity() - headroom {
             return Err(SendError::BufferFull);
         }
-        buf.set_meta(meta.meta);
+        buf.set_meta(meta);
         buf.reserve(headroom);
         buf.set_len(max_size);
-        let egress = DatagramEgress {
-            route,
-            src,
-            dst: meta.remote_addr,
-            hop_limit,
-        };
-        Ok((buf, egress))
+        let size = f(&mut buf);
+        assert!(size <= max_size);
+        buf.set_len(size);
+        self.transmit_datagram(egress, buf).map_err(|(err, _)| err)
     }
 
     /// Check and route a datagram to send, before a packet buffer is allocated or
     /// changed for it. Fills in the destination in `meta`, and returns the route,
     /// the source and the hop limit.
-    fn route_datagram(&mut self, meta: &mut UdpMetadata) -> Result<(EgressRoute, SocketAddr, u8), SendError> {
+    fn route_datagram(&mut self, meta: &mut UdpMetadata) -> Result<DatagramEgress, SendError> {
         let (local, remote, binding, hop_limit) = {
             let socket = self.inner();
             (
@@ -1030,7 +1091,7 @@ impl UdpSocket<'_, '_> {
         // the egress one (weak host model). A stack-selected source is ours by
         // construction, this catches an explicit or bound source address that
         // isn't (or no longer is) ours.
-        if !self.tx.is_source_for(src_addr, &route) {
+        if !self.tx.is_source_for(src_addr, &route, binding) {
             return Err(SendError::Unaddressable);
         }
 
@@ -1043,7 +1104,12 @@ impl UdpSocket<'_, '_> {
             return Err(SendError::DeviceBusy);
         }
 
-        Ok((route, SocketAddr::new(src_addr, local.port), hop_limit))
+        Ok(DatagramEgress {
+            route,
+            src: SocketAddr::new(src_addr, local.port),
+            dst: meta.remote_addr,
+            hop_limit,
+        })
     }
 
     /// Prepend the UDP header to a datagram's payload and send it.
@@ -1064,7 +1130,21 @@ impl UdpSocket<'_, '_> {
             udp.set_src_port(src.port);
             udp.set_dst_port(dst.port);
             udp.set_len((size + UDP_HEADER_LEN) as u16);
-            if !self.tx.checksum_caps(&route).udp.tx {
+            // A device sees the individual IP fragments and cannot compute
+            // a transport checksum over the original datagram.
+            let fragmented = match dst.addr {
+                #[cfg(feature = "ipv4")]
+                IpAddr::V4(_) => {
+                    cfg!(feature = "ipv4-fragmentation")
+                        && size + UDP_HEADER_LEN + crate::wire::IPV4_HEADER_LEN > route.ip_mtu
+                }
+                #[cfg(feature = "ipv6")]
+                IpAddr::V6(_) => {
+                    cfg!(feature = "ipv6-fragmentation")
+                        && size + UDP_HEADER_LEN + crate::wire::IPV6_HEADER_LEN > route.ip_mtu
+                }
+            };
+            if fragmented || !self.tx.checksum_caps(&route).udp.tx {
                 udp.fill_checksum(&src.addr, &dst.addr);
             } else {
                 // A zero checksum means "no checksum" on UDP-over-IPv4, and is what a
@@ -1205,7 +1285,7 @@ impl Stack<'_> {
 /// The socket a datagram with this tuple should go to, or `None` if no socket
 /// wants it.
 ///
-/// Linear scan, most specific match wins: every candidate whose specified tuple
+/// The most specific match wins: every candidate whose specified tuple
 /// parts all match is scored by how specific those parts are. Connected sockets
 /// beat bound-only ones, exact addresses beat per-version wildcards beat
 /// wildcards. Ties (only possible between sockets specific in *different* parts)
@@ -1218,15 +1298,41 @@ fn demux(
     dst_addr: &IpAddr,
     dst_port: u16,
 ) -> Option<usize> {
-    let mut best: Option<(usize, u8)> = None;
-    for (index, socket) in sockets.iter() {
-        if let Some(score) = socket.match_score(iface, src_addr, src_port, dst_addr, dst_port)
-            && best.is_none_or(|(_, best_score)| score > best_score)
-        {
-            best = Some((index, score));
-        }
+    #[cfg(feature = "socket-hashmap")]
+    {
+        use crate::storage::socket_index::{addresses, flow_scopes};
+        let keys = flow_scopes(iface).flat_map(|binding| {
+            addresses(*dst_addr).into_iter().flat_map(move |local| {
+                addresses(*src_addr).into_iter().flat_map(move |remote| {
+                    [src_port, 0].map(|port| {
+                        (
+                            binding,
+                            ListenSocketAddr {
+                                addr: local,
+                                port: dst_port,
+                            },
+                            ListenSocketAddr { addr: remote, port },
+                        )
+                    })
+                })
+            })
+        });
+        sockets.best(keys, |socket| {
+            socket.match_score(iface, src_addr, src_port, dst_addr, dst_port)
+        })
     }
-    best.map(|(index, _)| index)
+    #[cfg(not(feature = "socket-hashmap"))]
+    {
+        let mut best: Option<(usize, u8)> = None;
+        for (index, socket) in sockets.iter() {
+            if let Some(score) = socket.match_score(iface, src_addr, src_port, dst_addr, dst_port)
+                && best.is_none_or(|(_, best_score)| score > best_score)
+            {
+                best = Some((index, score));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
 }
 
 /// Deliver an ICMP error to the UDP socket whose packet provoked it.
@@ -1409,7 +1515,7 @@ mod test {
             dst: stack
                 .ifaces
                 .get(iface.index())
-                .v4_dst_kind(dst_addr)
+                .v4_dst_kind(dst_addr, &stack.inner.routes)
                 .unwrap_or(DstKind::Unicast),
         }
     }
@@ -1573,6 +1679,55 @@ mod test {
             socket.send_slice(b"hi", (REMOTE_ADDR, REMOTE_PORT)),
             Err(SendError::Unaddressable)
         );
+    }
+
+    #[cfg(all(feature = "socket-hashmap", feature = "iface-bind", feature = "icmp-errors"))]
+    #[test]
+    fn indexed_demux_matches_slab_order_after_slot_reuse() {
+        let mut stack = stack_with_iface();
+        let iface = IfaceHandle::new(0);
+        let sockets: Vec<_> = (1000..5100)
+            .map(|port| {
+                let h = stack.add_udp_socket().unwrap();
+                stack.udp_socket(h).bind(port, ListenSocketAddr::UNSPECIFIED).unwrap();
+                h
+            })
+            .collect();
+        for index in (0..sockets.len()).step_by(3) {
+            stack.remove_udp_socket(sockets[index]);
+        }
+        for port in (1000..5100).step_by(6) {
+            let h = stack.add_udp_socket().unwrap();
+            let mut socket = stack.udp_socket(h);
+            socket.bind_to_iface(Some(iface)).unwrap();
+            socket
+                .bind(port, SocketAddr::new(REMOTE_ADDR.into(), REMOTE_PORT))
+                .unwrap();
+        }
+        let sockets = &stack.sockets.udp;
+        for local in (1000..5100).step_by(37) {
+            for arrival in [Some(iface), Some(IfaceHandle::new(1)), None] {
+                let score = |s: &UdpSocketState| {
+                    s.match_score(arrival, &REMOTE_ADDR.into(), REMOTE_PORT, &LOCAL_ADDR.into(), local)
+                };
+                let linear = sockets
+                    .iter()
+                    .filter_map(|(i, s)| score(s).map(|n| (n, core::cmp::Reverse(i))))
+                    .max()
+                    .map(|(_, i)| i.0);
+                assert_eq!(
+                    demux(
+                        sockets,
+                        arrival,
+                        &REMOTE_ADDR.into(),
+                        REMOTE_PORT,
+                        &LOCAL_ADDR.into(),
+                        local
+                    ),
+                    linear
+                );
+            }
+        }
     }
 
     #[test]

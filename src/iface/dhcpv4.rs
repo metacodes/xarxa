@@ -877,6 +877,8 @@ impl IfaceState<'_> {
                     cidr,
                     origin: AddrOrigin::Dhcpv4,
                     preferred: Preferred::Always,
+                    #[cfg(feature = "ipv6-dad")]
+                    state: crate::iface::AddressState::Assigned,
                 };
                 if self.ip_addrs.push(addr).is_err() {
                     warn!("dhcp: address table full (iface-addr-count), leased address not assigned");
@@ -1185,7 +1187,9 @@ mod test {
             &[IfaceAddr {
                 cidr: IpCidr::new(OFFERED_IP.into(), 24),
                 origin: AddrOrigin::Dhcpv4,
-                preferred: Preferred::Always
+                preferred: Preferred::Always,
+                #[cfg(feature = "ipv6-dad")]
+                state: crate::iface::AddressState::Assigned,
             }]
         );
         let route = stack.routes().default_ipv4_route().unwrap();
@@ -1781,7 +1785,9 @@ mod test {
             &[IfaceAddr {
                 cidr: IpCidr::new(OFFERED_IP.into(), 24),
                 origin: AddrOrigin::Dhcpv4,
-                preferred: Preferred::Always
+                preferred: Preferred::Always,
+                #[cfg(feature = "ipv6-dad")]
+                state: crate::iface::AddressState::Assigned,
             }]
         );
         let route = stack.routes().default_ipv4_route().unwrap();
@@ -1876,7 +1882,9 @@ mod test {
             &[IfaceAddr {
                 cidr: IpCidr::new(OFFERED_IP.into(), 24),
                 origin: AddrOrigin::Dhcpv4,
-                preferred: Preferred::Always
+                preferred: Preferred::Always,
+                #[cfg(feature = "ipv6-dad")]
+                state: crate::iface::AddressState::Assigned,
             }]
         );
         assert!(stack.routes().default_ipv4_route().is_some());

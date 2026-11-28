@@ -35,6 +35,10 @@ pub type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
 /// Frames transmitted so far, oldest first.
 pub type Sent = Rc<RefCell<Vec<Vec<u8>>>>;
 
+/// Segmentation requests, with their MSS and the original superpacket.
+#[cfg(feature = "tcp-segmentation-offload")]
+pub type Superpackets = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
+
 /// The metadata of the transmitted frames, oldest first.
 #[cfg(feature = "packetmeta-id")]
 pub type SentMeta = Rc<RefCell<Vec<PacketMeta>>>;
@@ -64,6 +68,10 @@ pub struct TestDevice {
     pub medium: Medium,
     /// The MTU it reports.
     pub mtu: usize,
+    #[cfg(feature = "tcp-segmentation-offload")]
+    pub segmentation: xarxa::driver::TcpSegmentation,
+    #[cfg(feature = "tcp-segmentation-offload")]
+    pub superpackets: Superpackets,
     /// The checksums it claims to compute and verify itself.
     pub checksum: ChecksumCapabilities,
     /// The headroom it asks for in front of transmitted frames. It checks that
@@ -71,8 +79,18 @@ pub struct TestDevice {
     pub tx_headroom: usize,
     /// Frames to hand to the stack, oldest first.
     pub rx: Queue,
+    /// Start of the most recent packet passed across each driver boundary.
+    pub rx_ptr: Rc<Cell<*const u8>>,
+    pub tx_ptr: Rc<Cell<*const u8>>,
     /// Frames the stack transmitted, oldest first.
     pub tx: Sent,
+    #[cfg(feature = "tx-scatter-gather")]
+    pub scatter: bool,
+    #[cfg(feature = "tx-scatter-gather")]
+    pub refuse_vectored: Rc<Cell<bool>>,
+    /// The lengths of the borrowed payloads in each accepted frame.
+    #[cfg(feature = "tx-scatter-gather")]
+    pub slices: Rc<RefCell<Vec<[usize; 2]>>>,
     /// The metadata of those frames.
     #[cfg(feature = "packetmeta-id")]
     pub tx_meta: SentMeta,
@@ -105,9 +123,21 @@ impl TestDevice {
             medium,
             mtu: 1500,
             checksum: ChecksumCapabilities::default(),
+            #[cfg(feature = "tcp-segmentation-offload")]
+            segmentation: Default::default(),
+            #[cfg(feature = "tcp-segmentation-offload")]
+            superpackets: Default::default(),
             tx_headroom: TX_HEADROOM,
             rx: Rc::new(RefCell::new(VecDeque::new())),
+            rx_ptr: Default::default(),
+            tx_ptr: Default::default(),
             tx: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(feature = "tx-scatter-gather")]
+            scatter: false,
+            #[cfg(feature = "tx-scatter-gather")]
+            refuse_vectored: Default::default(),
+            #[cfg(feature = "tx-scatter-gather")]
+            slices: Default::default(),
             #[cfg(feature = "packetmeta-id")]
             tx_meta: Rc::new(RefCell::new(Vec::new())),
             room: Rc::new(Cell::new(None)),
@@ -176,6 +206,17 @@ impl TestDevice {
         driver.hardware_addr = hw;
         stack.add_iface_borrowed(Box::leak(Box::new(driver))).unwrap()
     }
+
+    #[cfg(feature = "packetmeta-id")]
+    fn record_meta(&mut self, meta: PacketMeta) {
+        self.tx_meta.borrow_mut().push(meta);
+        #[cfg(feature = "packetmeta-timestamp")]
+        if meta.request_timestamp
+            && let Some(timestamp) = self.tx_stamp
+        {
+            self.tx_stamps.push_back(TxTimestamp { id: meta.id, timestamp });
+        }
+    }
 }
 
 impl Driver for TestDevice {
@@ -184,7 +225,15 @@ impl Driver for TestDevice {
         caps.medium = self.medium.into();
         caps.max_transmission_unit = self.mtu;
         caps.checksum = self.checksum;
+        #[cfg(feature = "tcp-segmentation-offload")]
+        {
+            caps.tcp_segmentation = self.segmentation;
+        }
         caps.tx_headroom = self.tx_headroom;
+        #[cfg(feature = "tx-scatter-gather")]
+        {
+            caps.tx_scatter_gather = self.scatter;
+        }
         caps
     }
 
@@ -220,6 +269,7 @@ impl Driver for TestDevice {
         let mut buf = self.rx_buf.borrow_mut().take().unwrap();
         buf.set_len(bytes.len());
         buf.copy_from_slice(&bytes);
+        self.rx_ptr.set(buf.as_ptr());
         #[cfg(feature = "packetmeta-id")]
         {
             *buf.meta_mut() = self.rx_meta;
@@ -227,8 +277,33 @@ impl Driver for TestDevice {
         Some(buf)
     }
 
+    #[cfg(feature = "tcp-segmentation-offload")]
+    fn transmit_segmented(&mut self, buf: DriverBuf, mss: u16) -> Result<(), DriverBuf> {
+        assert!(buf.headroom() >= self.tx_headroom);
+        self.superpackets.borrow_mut().push((mss, buf.to_vec()));
+        Ok(())
+    }
+
     fn can_transmit(&mut self) -> bool {
         self.room.get().is_none_or(|room| room > 0)
+    }
+
+    #[cfg(feature = "tx-scatter-gather")]
+    fn transmit_vectored(&mut self, header: &[u8], payload: [&[u8]; 2], meta: xarxa::driver::PacketMeta) -> bool {
+        assert!(self.scatter && self.tx_headroom == 0);
+        if self.refuse_vectored.get() || !self.can_transmit() {
+            return false;
+        }
+        if let Some(room) = self.room.get() {
+            self.room.set(Some(room - 1));
+        }
+        #[cfg(feature = "packetmeta-id")]
+        self.record_meta(meta);
+        #[cfg(not(feature = "packetmeta-id"))]
+        let _ = meta;
+        self.slices.borrow_mut().push(payload.map(<[u8]>::len));
+        self.tx.borrow_mut().push([header, payload[0], payload[1]].concat());
+        true
     }
 
     fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
@@ -245,16 +320,8 @@ impl Driver for TestDevice {
             self.room.set(Some(room - 1));
         }
         #[cfg(feature = "packetmeta-id")]
-        {
-            let meta = buf.meta();
-            self.tx_meta.borrow_mut().push(meta);
-            #[cfg(feature = "packetmeta-timestamp")]
-            if meta.request_timestamp
-                && let Some(timestamp) = self.tx_stamp
-            {
-                self.tx_stamps.push_back(TxTimestamp { id: meta.id, timestamp });
-            }
-        }
+        self.record_meta(buf.meta());
+        self.tx_ptr.set(buf.as_ptr());
         self.tx.borrow_mut().push(buf.to_vec());
         Ok(())
     }

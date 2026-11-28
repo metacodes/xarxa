@@ -43,11 +43,17 @@ pub mod dns;
 #[cfg(feature = "std")]
 pub mod driver_impls;
 pub mod error;
-#[cfg(any(feature = "ipv4-fragmentation", feature = "sixlowpan-fragmentation"))]
+#[cfg(any(
+    feature = "ipv4-fragmentation",
+    feature = "ipv6-fragmentation",
+    feature = "sixlowpan-fragmentation"
+))]
 mod fragmentation;
 #[cfg(feature = "icmp-errors")]
 mod icmp_error;
 pub mod iface;
+#[cfg(any(feature = "ipv6-fragmentation", feature = "ipv6-reassembly"))]
+mod ipv6_frag;
 #[cfg(feature = "multicast")]
 mod multicast;
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -58,7 +64,11 @@ mod pool;
 mod rand;
 #[cfg(feature = "_raw")]
 pub mod raw;
-#[cfg(any(feature = "ipv4-reassembly", feature = "sixlowpan-reassembly"))]
+#[cfg(any(
+    feature = "ipv4-reassembly",
+    feature = "ipv6-reassembly",
+    feature = "sixlowpan-reassembly"
+))]
 mod reassembly;
 pub mod route;
 #[cfg(feature = "medium-ieee802154")]
@@ -69,6 +79,8 @@ mod storage;
 pub mod tcp;
 #[cfg(test)]
 mod test_device;
+#[cfg(all(feature = "threaded", any(feature = "tcp", feature = "udp", feature = "_raw")))]
+pub mod threaded;
 pub mod time;
 #[cfg(feature = "udp")]
 pub mod udp;

@@ -146,6 +146,18 @@ impl ChecksumCapabilities {
     }
 }
 
+/// Maximum IP packet length accepted by the device for TCP segmentation,
+/// including IP and TCP headers. Zero disables offload for that family.
+#[cfg(feature = "tcp-segmentation-offload")]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpSegmentation {
+    /// Maximum IPv4 superpacket length.
+    pub ipv4: u16,
+    /// Maximum IPv6 superpacket length.
+    pub ipv6: u16,
+}
+
 /// A description of a device's capabilities.
 ///
 /// This is `#[non_exhaustive]` so that capabilities can be added later without breaking
@@ -171,6 +183,11 @@ pub struct Capabilities {
     /// by this function.
     pub max_transmission_unit: usize,
 
+    /// TCP segmentation limits. Only advertise this when implementing
+    /// [`Driver::transmit_segmented`].
+    #[cfg(feature = "tcp-segmentation-offload")]
+    pub tcp_segmentation: TcpSegmentation,
+
     /// Checksum offload.
     ///
     /// Which checksums the device's hardware verifies or computes, so the
@@ -185,6 +202,11 @@ pub struct Capabilities {
     ///
     /// Default: 0.
     pub tx_headroom: usize,
+
+    /// The driver can consume a header and borrowed payload synchronously in
+    /// one transmission. See [`Driver::transmit_vectored`].
+    #[cfg(feature = "tx-scatter-gather")]
+    pub tx_scatter_gather: bool,
 }
 
 impl Default for Capabilities {
@@ -194,6 +216,10 @@ impl Default for Capabilities {
             max_transmission_unit: 1514,
             checksum: ChecksumCapabilities::default(),
             tx_headroom: 0,
+            #[cfg(feature = "tx-scatter-gather")]
+            tx_scatter_gather: false,
+            #[cfg(feature = "tcp-segmentation-offload")]
+            tcp_segmentation: Default::default(),
         }
     }
 }
@@ -337,6 +363,32 @@ pub trait Driver {
     ///   queued right now (device busy or queue full).
     fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf>;
 
+    /// Transmit one frame from disjoint slices. The header contains the link,
+    /// IP and transport headers. The payload follows in order. Its second
+    /// slice is empty unless the data wraps around a socket buffer.
+    ///
+    /// Return true after consuming the entire frame, or false if the device
+    /// accepted none of it. The slices are borrowed only for this call.
+    /// Packet metadata has the same meaning as on [`transmit`](Self::transmit).
+    #[cfg(feature = "tx-scatter-gather")]
+    fn transmit_vectored(&mut self, header: &[u8], payload: [&[u8]; 2], meta: PacketMeta) -> bool {
+        let _ = (header, payload, meta);
+        false
+    }
+
+    /// Split a TCP superpacket for transmission. Each wire segment carries at
+    /// most `mss` payload bytes. Advance its sequence number and IP length,
+    /// compute its TCP and IPv4 checksums, and carry PSH or FIN only on the
+    /// last segment. The superpacket's checksum fields are zero. The stack
+    /// supplies ordinary IP and TCP headers, including negotiated TCP options.
+    ///
+    /// On backpressure, return the entire buffer without sending any part.
+    #[cfg(feature = "tcp-segmentation-offload")]
+    fn transmit_segmented(&mut self, buf: DriverBuf, mss: u16) -> Result<(), DriverBuf> {
+        let _ = mss;
+        Err(buf)
+    }
+
     /// Poll for the timestamp of an already-transmitted packet.
     ///
     /// Returns the transmit timestamp of a packet previously sent with
@@ -414,6 +466,14 @@ impl<T: Driver + ?Sized> Driver for &mut T {
     }
     fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
         T::transmit(self, buf)
+    }
+    #[cfg(feature = "tx-scatter-gather")]
+    fn transmit_vectored(&mut self, header: &[u8], payload: [&[u8]; 2], meta: PacketMeta) -> bool {
+        T::transmit_vectored(self, header, payload, meta)
+    }
+    #[cfg(feature = "tcp-segmentation-offload")]
+    fn transmit_segmented(&mut self, buf: DriverBuf, mss: u16) -> Result<(), DriverBuf> {
+        T::transmit_segmented(self, buf, mss)
     }
     #[cfg(feature = "packetmeta-timestamp")]
     fn poll_tx_timestamp(&mut self) -> Option<TxTimestamp> {
