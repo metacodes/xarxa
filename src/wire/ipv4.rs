@@ -375,7 +375,7 @@ impl<'a> Packet<'a> {
             return true;
         }
 
-        checksum::data(&self.buffer[..self.header_len() as usize]) == !0
+        checksum::header(&self.buffer[..self.header_len() as usize]) == !0
     }
 
     /// Return a pointer to the payload.
@@ -484,7 +484,7 @@ impl<'a> Packet<'a> {
     /// Compute and fill in the header checksum.
     pub fn fill_checksum(&mut self) {
         self.set_checksum(0);
-        let checksum = !checksum::data(&self.buffer[..self.header_len() as usize]);
+        let checksum = !checksum::header(&self.buffer[..self.header_len() as usize]);
         self.set_checksum(checksum)
     }
 

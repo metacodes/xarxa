@@ -83,6 +83,8 @@ EXTRAS = [
     "tcp-timestamps,defmt",
     "tcp-sack",
     "tcp-sack,defmt",
+    "tcp-rx-zero-copy",
+    "tcp-rx-zero-copy,tcp-sack,defmt",
     "tcp-reno",
     "tcp-cubic",
     "ipv4-fragmentation",
@@ -229,9 +231,10 @@ def collect():
     cmds.test(FULL)
     # Once more with Reno congestion control: the default set has CUBIC, and the
     # two are mutually exclusive, so this is the default set with one swapped for
-    # the other. (Without either feature TCP does no congestion control at all,
-    # and the tests that exercise a congestion window are gated on `tcp-reno`.)
-    cmds.test(join("alloc,threaded,socket-hashmap,tcp-segmentation-offload,tx-scatter-gather", FULL, "tcp-reno"), lib=False)
+    # the other, plus zero-copy TCP receive. (Without either feature TCP does no
+    # congestion control at all, and the tests that exercise a congestion window
+    # are gated on `tcp-reno`.)
+    cmds.test(join("alloc,threaded,socket-hashmap,tcp-segmentation-offload,tx-scatter-gather,tcp-rx-zero-copy", FULL, "tcp-reno"), lib=False)
     cmds.raw(["build", "--examples"])
 
     return cmds.all()

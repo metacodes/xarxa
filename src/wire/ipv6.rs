@@ -13,11 +13,6 @@ pub use super::IpProtocol as Protocol;
 /// [RFC 8200 § 5]: https://tools.ietf.org/html/rfc8200#section-5
 pub const MIN_MTU: usize = 1280;
 
-/// Size of IPv6 adderess in octets.
-///
-/// [RFC 8200 § 2]: https://www.rfc-editor.org/rfc/rfc4291#section-2
-pub const ADDR_SIZE: usize = 16;
-
 /// The link-local [all nodes multicast address].
 ///
 /// [all nodes multicast address]: https://tools.ietf.org/html/rfc4291#section-2.7.1
@@ -52,12 +47,6 @@ pub(crate) trait AddressExt {
     ///
     /// [link-local]: https://tools.ietf.org/html/rfc4291#section-2.5.6
     fn is_link_local(&self) -> bool;
-
-    /// Helper function used to mask an address given a prefix.
-    ///
-    /// # Panics
-    /// This function panics if `mask` is greater than 128.
-    fn mask(&self, mask: u8) -> [u8; ADDR_SIZE];
 
     /// The solicited node for the given unicast address.
     ///
@@ -117,21 +106,6 @@ impl AddressExt for Address {
     fn is_link_local(&self) -> bool {
         let octets = self.octets();
         octets[0] == 0xfe && octets[1] & 0xc0 == 0x80
-    }
-
-    fn mask(&self, mask: u8) -> [u8; ADDR_SIZE] {
-        assert!(mask <= 128);
-        let mut bytes = [0u8; ADDR_SIZE];
-        let idx = (mask as usize) / 8;
-        let modulus = (mask as usize) % 8;
-        let octets = self.octets();
-        let (first, second) = octets.split_at(idx);
-        bytes[0..idx].copy_from_slice(first);
-        if idx < ADDR_SIZE {
-            let part = second[0];
-            bytes[idx] = part & (!(0xff >> modulus) as u8);
-        }
-        bytes
     }
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -246,12 +220,10 @@ impl Cidr {
     /// Query whether the subnetwork described by this IPv6 CIDR block contains
     /// the given address.
     pub fn contains_addr(&self, addr: &Address) -> bool {
-        // right shift by 128 is not legal
-        if self.prefix_len == 0 {
-            return true;
-        }
-
-        self.address.mask(self.prefix_len) == addr.mask(self.prefix_len)
+        // Routing asks this for every egress packet, so compare the prefix bits
+        // as one integer. A /0 prefix has an empty mask: shifting by 128 is None.
+        let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix_len)).unwrap_or(0);
+        (self.address.to_bits() ^ addr.to_bits()) & mask == 0
     }
 
     /// Query whether the subnetwork described by this IPV6 CIDR block contains
@@ -578,25 +550,6 @@ pub(crate) mod test {
         assert!(!TEST_SOL_NODE_MCAST_ADDR.is_loopback());
         assert!(!TEST_SOL_NODE_MCAST_ADDR.is_unique_local());
         assert!(TEST_SOL_NODE_MCAST_ADDR.is_solicited_node_multicast());
-    }
-
-    #[test]
-    fn test_mask() {
-        let addr = Address::new(0x0123, 0x4567, 0x89ab, 0, 0, 0, 0, 1);
-        assert_eq!(addr.mask(11), [0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(addr.mask(15), [0x01, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(
-            addr.mask(26),
-            [0x01, 0x23, 0x45, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(
-            addr.mask(128),
-            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-        );
-        assert_eq!(
-            addr.mask(127),
-            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
     }
 
     #[test]

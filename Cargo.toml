@@ -145,6 +145,11 @@ multicast = []
 tcp-timestamps = ["tcp"]
 ## Send selective acknowledgement ranges (RFC 2018).
 tcp-sack = ["tcp"]
+## Keep in-order TCP segments in the packet buffers they arrived in until the
+## application reads them, instead of copying them into the receive buffer. Each
+## socket keeps up to `tcp-rx-buf-count` of them, and only while the pool has
+## buffers to spare.
+tcp-rx-zero-copy = ["tcp"]
 ## Automatically reply to pings (ICMP echo requests).
 icmp-ping-reply = []
 ## Bind sockets to an interface with `bind_to_iface`. A bound socket only
@@ -389,6 +394,18 @@ tcp-listener-backlog-8 = []
 tcp-listener-backlog-16 = []
 tcp-listener-backlog-32 = []
 tcp-listener-backlog-64 = []
+
+tcp-rx-buf-count-1 = []
+tcp-rx-buf-count-2 = []
+tcp-rx-buf-count-3 = []
+tcp-rx-buf-count-4 = []
+tcp-rx-buf-count-5 = []
+tcp-rx-buf-count-6 = []
+tcp-rx-buf-count-7 = []
+tcp-rx-buf-count-8 = [] # Default
+tcp-rx-buf-count-16 = []
+tcp-rx-buf-count-32 = []
+tcp-rx-buf-count-64 = []
 
 assembler-max-segment-count-1 = []
 assembler-max-segment-count-2 = []

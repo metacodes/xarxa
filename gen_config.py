@@ -56,6 +56,8 @@ feature("tcp_listener_count", default=2, min=1, max=64, pow2=8)
 feature("udp_rx_queue_count", default=4, min=1, max=64, pow2=8)
 feature("raw_rx_queue_count", default=4, min=1, max=64, pow2=8)
 feature("tcp_listener_backlog", default=4, min=1, max=64, pow2=8)
+# Received TCP segments a socket keeps in their packet buffers (feature `tcp-rx-zero-copy`).
+feature("tcp_rx_buf_count", default=8, min=1, max=64, pow2=8)
 feature("assembler_max_segment_count", default=4, min=1, max=32, pow2=4)
 
 # IPv4 and 6LoWPAN reassembly (features `ipv4-reassembly`,

@@ -595,17 +595,26 @@ pub mod checksum {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     pub fn data(data: &[u8]) -> u16 {
         let mut total = 0;
-        // Eight independent sums let the compiler widen and add a vector of
-        // native 16-bit words at a time. Bound the subtotal before folding.
+        // 32 independent sums are four vector accumulators per widened half, so
+        // consecutive 64-byte blocks don't wait on each other's adds. Eight
+        // sums take the remaining 16-byte blocks. Bound the subtotal before folding.
         for group in data.chunks(65536) {
-            let (blocks, tail) = group.as_chunks::<16>();
-            let mut lanes = [0u32; 8];
+            let (blocks, rest) = group.as_chunks::<64>();
+            let mut lanes = [0u32; 32];
             for block in blocks {
                 for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
                     *lane += u32::from(u16::from_ne_bytes(*word));
                 }
             }
-            total = propagate_carries(u32::from(total) + lanes.into_iter().sum::<u32>() + sum(tail));
+            let (blocks, tail) = rest.as_chunks::<16>();
+            let mut small = [0u32; 8];
+            for block in blocks {
+                for (lane, word) in small.iter_mut().zip(block.as_chunks::<2>().0) {
+                    *lane += u32::from(u16::from_ne_bytes(*word));
+                }
+            }
+            let group_sum = lanes.into_iter().sum::<u32>() + small.into_iter().sum::<u32>() + sum(tail);
+            total = propagate_carries(u32::from(total) + group_sum);
         }
         u16::to_be(total)
     }
@@ -650,6 +659,26 @@ pub mod checksum {
             acc += u32::from(u16::from_ne_bytes([*byte, 0]));
         }
         acc
+    }
+
+    #[cfg(feature = "ipv4")]
+    /// [`data`] for an IPv4 header. Nearly every header is 20 bytes, five words
+    /// summed inline: cheaper than the call and loops of `data`, on every packet.
+    #[inline]
+    pub(crate) fn header(header: &[u8]) -> u16 {
+        let Ok(words) = <&[u8; 20]>::try_from(header) else {
+            return data(header);
+        };
+        let acc: u64 = words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u64::from(u32::from_ne_bytes(*w)))
+            .sum();
+        // Five words fit in 35 bits: one fold to 33 bits, one to 32.
+        let acc = (acc & 0xffff_ffff) + (acc >> 32);
+        let acc = (acc & 0xffff_ffff) + (acc >> 32);
+        u16::to_be(propagate_carries(acc as u32))
     }
 
     /// Combine several RFC 1071 compliant checksums.
@@ -819,6 +848,48 @@ pub(crate) mod test {
             port: 8080,
         };
         assert_eq!("[::1]:8080", format!("{endpoint}"));
+    }
+
+    #[test]
+    fn test_data_checksum_matches_rfc1071() {
+        // Big-endian words with end-around carry. 0 and 0xffff are both zero.
+        fn reference(data: &[u8]) -> u16 {
+            let mut acc: u64 = data
+                .chunks(2)
+                .map(|w| u64::from(w[0]) << 8 | u64::from(*w.get(1).unwrap_or(&0)))
+                .sum();
+            while acc >> 16 != 0 {
+                acc = (acc & 0xffff) + (acc >> 16);
+            }
+            acc as u16
+        }
+        let ones = alloc::vec![0xffu8; 140_000];
+        let mixed: alloc::vec::Vec<u8> = (0..140_001u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let lens = (0..300).chain([1459, 1460, 1472, 65535, 65536, 65537, 131_072, 140_000]);
+        for len in lens {
+            for data in [&ones[..len], &mixed[..len], &mixed[1..len + 1]] {
+                assert_eq!(checksum::data(data) % 0xffff, reference(data) % 0xffff, "{len} bytes");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ipv4")]
+    fn test_header_checksum_matches_data() {
+        let mixed: alloc::vec::Vec<u8> = (0..4000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        let ones = [0xffu8; 60];
+        for at in 0..200 {
+            for len in [20, 24, 60] {
+                let header = &mixed[at..at + len];
+                assert_eq!(checksum::header(header), checksum::data(header), "{len} bytes at {at}");
+            }
+        }
+        assert_eq!(checksum::header(&ones[..20]), checksum::data(&ones[..20]));
+        assert_eq!(checksum::header(&[0; 20]), checksum::data(&[0; 20]));
     }
 
     #[test]

@@ -132,6 +132,12 @@ pub const UDP_RX_QUEUE_COUNT: usize = raw::UDP_RX_QUEUE_COUNT;
 /// This is a limit with and without `alloc`. Default: 4.
 pub const RAW_RX_QUEUE_COUNT: usize = raw::RAW_RX_QUEUE_COUNT;
 
+/// Max received segments a TCP socket keeps in their packet buffers, with the
+/// `tcp-rx-zero-copy` feature. Others are copied into its receive buffer.
+///
+/// This is a limit with and without `alloc`. Default: 8.
+pub const TCP_RX_BUF_COUNT: usize = raw::TCP_RX_BUF_COUNT;
+
 /// Max connections a TCP listener queues for accepting: the SYN backlog.
 ///
 /// SYNs arriving on a full queue are dropped, so the peer retries. A queued SYN

@@ -2,7 +2,7 @@
 
 The firmware builds and Linux workloads use the same pinned version of the [upstream benchmark](https://github.com/embassy-rs/xarxa-bench/tree/97d172909a8e29d6b5c267c4e31ecff28dc43d16), smoltcp 0.13.1 and lwIP 2.2.1. The board adapter supplies owned buffers to the receive descriptors and releases each transmitted buffer when the DMA descriptor returns. The host adapter uses a Linux TAP device and the upstream TCP and UDP application loops.
 
-The Xarxa source includes the roadmap changes on top of commit `ea72bb335dec9793fd430d2177a69dcf4aca7469`. Locked rebuilds reproduced the measured Linux executables byte for byte. [Ordinary TAP binary digests](results/binaries.sha256) · [Bounded ingress binary digests](results/binaries-bounded.sha256)
+The Xarxa source includes the roadmap changes on top of commit `ea72bb335dec9793fd430d2177a69dcf4aca7469`. The Linux and firmware figures below were measured at commit `31e1e4d`. The pool slot reuse, AArch64 checksum, IPv4 header checksum, IPv6 prefix match, zero-copy TCP receive and TCP header prediction changes after it have so far been measured only in process, on macOS: [in-process comparison](inproc/README.md). `sh benchmarks/host/rerun.sh` repeats the single-workload Linux matrix and the 10 Gbit/s UDP receive check. Locked rebuilds reproduced the measured Linux executables byte for byte. [Ordinary TAP binary digests](results/binaries.sha256) · [Bounded ingress binary digests](results/binaries-bounded.sha256)
 
 ## Firmware memory
 
