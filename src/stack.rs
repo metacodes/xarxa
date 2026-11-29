@@ -2245,6 +2245,8 @@ impl<'d> Stack<'d> {
             trace!("tcp: checksum incorrect");
             return;
         }
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        let header_len = usize::from(tcp_packet.header_len());
         let Ok(tcp_repr) = TcpRepr::parse(&tcp_packet, &src_addr, &dst_addr) else {
             trace!("tcp: malformed packet");
             return;
@@ -2253,6 +2255,9 @@ impl<'d> Stack<'d> {
         // Connected sockets: exact 4-tuple match.
         let mut matched = false;
         let mut result = ProcessResult::None;
+        // The socket that accepted the payload without copying it, if any.
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        let mut deferred = None;
         #[cfg(feature = "socket-hashmap")]
         let selected = self.sockets.tcp.best(
             crate::storage::socket_index::flow_scopes(Some(iface)).map(|binding| {
@@ -2265,13 +2270,26 @@ impl<'d> Stack<'d> {
             |socket| socket.accepts(&src_addr, &dst_addr, &tcp_repr).then_some(0),
         );
         #[cfg(feature = "socket-hashmap")]
-        let sockets = selected.map(|index| self.sockets.tcp.get_mut(index)).into_iter();
+        let sockets = selected
+            .map(|index| (index, self.sockets.tcp.get_mut(index)))
+            .into_iter();
         #[cfg(not(feature = "socket-hashmap"))]
-        let sockets = self.sockets.tcp.iter_mut().map(|(_, s)| s);
-        for socket in sockets {
+        let sockets = self.sockets.tcp.iter_mut();
+        for (_index, socket) in sockets {
             if socket.binding_matches(iface) && socket.accepts(&src_addr, &dst_addr, &tcp_repr) {
                 matched = true;
-                result = socket.process(now, &src_addr, &dst_addr, &tcp_repr);
+                #[cfg(feature = "tcp-rx-zero-copy")]
+                {
+                    result = socket.process_keeping(now, &src_addr, &dst_addr, &tcp_repr);
+                    let len = socket.take_deferred();
+                    if len != 0 {
+                        deferred = Some((_index, len));
+                    }
+                }
+                #[cfg(not(feature = "tcp-rx-zero-copy"))]
+                {
+                    result = socket.process(now, &src_addr, &dst_addr, &tcp_repr);
+                }
                 break;
             }
         }
@@ -2297,6 +2315,21 @@ impl<'d> Stack<'d> {
             if tcp_repr.control != TcpControl::Rst {
                 result = ProcessResult::Rst;
             }
+        }
+
+        // Hand the deferred payload's buffer to the socket, trimmed to the
+        // payload. Without one to spare, the socket copies it after all.
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        if let Some((index, len)) = deferred {
+            debug_assert!(matches!(result, ProcessResult::None));
+            buf.pull_front(header_len);
+            buf.set_len(len);
+            let socket = self.sockets.tcp.get_mut(index);
+            match self.inner.buffers.keep(buf) {
+                Ok(buf) => socket.keep_deferred(buf),
+                Err(buf) => socket.copy_deferred(&buf),
+            }
+            return;
         }
 
         if result == ProcessResult::Rst {

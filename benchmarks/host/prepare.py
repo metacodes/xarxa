@@ -72,8 +72,13 @@ fn poll(stack: &mut Stack) {
     # protocol versions. Only its board and logging dependencies disappear.
     board = (bench / "Cargo.toml").read_text()
     features = board[board.index("[features]"):board.index("[dependencies]")]
+    xarxa_features = '"xarxa/tx-scatter-gather"'
+    # A tree that has zero-copy TCP receive keeps a window's worth of segments,
+    # as deep as the UDP receive queue the workloads configure.
+    if "tcp-rx-zero-copy = " in (bench.parent / "Cargo.toml").read_text():
+        xarxa_features += ', "xarxa/tcp-rx-zero-copy", "xarxa/tcp-rx-buf-count-32"'
     features = features.replace('stack-xarxa = ["dep:xarxa"]',
-                                'stack-xarxa = ["dep:xarxa", "dep:static_cell", "xarxa/tx-scatter-gather"]')
+                                f'stack-xarxa = ["dep:xarxa", "dep:static_cell", {xarxa_features}]')
     features += '\ngso = ["stack-xarxa", "xarxa/std", "xarxa/tcp-segmentation-offload"]\n'
     features += 'bounded-rx = []\n'
     deps = board[board.index("[dependencies]"):board.index("embassy-stm32 =")]

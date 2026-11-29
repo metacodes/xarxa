@@ -36,6 +36,8 @@ mod congestion;
 mod listener;
 mod repr;
 mod ring_buffer;
+#[cfg(feature = "tcp-rx-zero-copy")]
+mod rx_queue;
 #[cfg(feature = "tcp-sack")]
 mod sack;
 
@@ -528,6 +530,10 @@ pub(crate) struct TcpSocketState<'d> {
     rtte: RttEstimator,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'d>,
+    /// In-order data kept in the packet buffers it arrived in. It comes before
+    /// what `rx_buffer` holds, and counts against its capacity.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    rx_queue: rx_queue::RxQueue,
     /// The sequence number of the remote's FIN, once one arrived in the window,
     /// in order or not. The stream ends there: nothing past it is kept. It is
     /// taken once the data before it is all in, which moves RCV.NXT past it.
@@ -716,6 +722,8 @@ impl<'d> TcpSocketState<'d> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            #[cfg(feature = "tcp-rx-zero-copy")]
+            rx_queue: Default::default(),
             rx_fin_seq: None,
             timeout: None,
             keep_alive: None,
@@ -773,7 +781,22 @@ impl<'d> TcpSocketState<'d> {
     /// RCV.NXT: the next sequence number expected from the remote.
     #[inline]
     fn recv_next(&self) -> TcpSeqNumber {
-        self.recv_read + self.rx_buffer.len()
+        self.recv_read + self.rx_used()
+    }
+
+    /// Received octets the application has yet to read.
+    #[inline]
+    fn rx_used(&self) -> usize {
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        return self.rx_buffer.len() + self.rx_queue.len();
+        #[cfg(not(feature = "tcp-rx-zero-copy"))]
+        self.rx_buffer.len()
+    }
+
+    /// Room left in the receive buffer's capacity.
+    #[inline]
+    fn rx_free(&self) -> usize {
+        self.rx_buffer.capacity() - self.rx_used()
     }
 
     /// What is left of the advertised receive window: the octets from RCV.NXT up
@@ -792,7 +815,7 @@ impl<'d> TcpSocketState<'d> {
     /// (RFC 7323 2.2).
     #[inline]
     fn syn_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX)
+        u16::try_from(self.rx_free()).unwrap_or(u16::MAX)
     }
 
     /// RCV.WND: the window to advertise, in octets from RCV.NXT. It is a multiple
@@ -804,7 +827,7 @@ impl<'d> TcpSocketState<'d> {
     /// min(RCV.BUFF / 2, MSS). The remote's MSS stands in for Eff.snd.MSS.
     fn recv_window(&self) -> usize {
         let shift = self.recv_window_shift;
-        let free = (self.rx_buffer.window() >> shift).min(u16::MAX as usize) << shift;
+        let free = (self.rx_free() >> shift).min(u16::MAX as usize) << shift;
         let left = self.recv_window_left();
         if free >= left + (self.rx_buffer.capacity() / 2).min(self.send_mss) {
             free
@@ -866,6 +889,8 @@ impl<'d> TcpSocketState<'d> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        self.rx_queue.clear();
         self.rx_fin_seq = None;
         self.tuple = None;
         self.close_reason = None;
@@ -1100,6 +1125,12 @@ impl<'d> TcpSocketState<'d> {
             recv_next,
             self.recv_adv
         );
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        self.rx_queue.check();
+        assert!(
+            self.rx_used() <= self.rx_buffer.capacity(),
+            "more received than the buffer holds"
+        );
         assert!(
             self.recv_adv - self.recv_read <= self.rx_buffer.capacity(),
             "the window up to {} doesn't fit the receive buffer of {} octets from {}",
@@ -1170,7 +1201,7 @@ impl<'d> TcpSocketState<'d> {
         // Nothing is received before the handshake completes.
         if matches!(state, State::SynSent | State::SynReceived) {
             assert!(
-                self.rx_buffer.is_empty() && self.assembler.is_empty(),
+                self.rx_used() == 0 && self.assembler.is_empty(),
                 "{} with data received",
                 state
             );
@@ -1372,6 +1403,8 @@ impl<'d> TcpSocketState<'d> {
     /// Returns what to answer it with right away. Nothing else is sent from here:
     /// the ACKs and data the segment calls for go out at the next
     /// [`dispatch`](Self::dispatch), later in the same poll.
+    // With `tcp-rx-zero-copy` the stack calls `process_keeping`, and the tests this.
+    #[cfg_attr(all(feature = "tcp-rx-zero-copy", not(test)), allow(dead_code))]
     pub(crate) fn process(
         &mut self,
         now: Instant,
@@ -1379,15 +1412,70 @@ impl<'d> TcpSocketState<'d> {
         dst_addr: &IpAddr,
         repr: &TcpRepr,
     ) -> ProcessResult {
-        let result = self.process_inner(now, src_addr, dst_addr, repr);
+        let result = self.process_inner(now, src_addr, dst_addr, repr, false);
         self.check_invariants();
         result
     }
 
-    fn process_inner(&mut self, now: Instant, src_addr: &IpAddr, dst_addr: &IpAddr, repr: &TcpRepr) -> ProcessResult {
+    /// [`process`](Self::process) for a segment whose packet buffer the caller
+    /// can hand over. An in-order payload may then be accepted without a copy:
+    /// [`take_deferred`](Self::take_deferred) gives its length, and the caller
+    /// passes its buffer to [`keep_deferred`](Self::keep_deferred) or its
+    /// octets to [`copy_deferred`](Self::copy_deferred), before anything else
+    /// touches the socket.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    pub(crate) fn process_keeping(
+        &mut self,
+        now: Instant,
+        src_addr: &IpAddr,
+        dst_addr: &IpAddr,
+        repr: &TcpRepr,
+    ) -> ProcessResult {
+        let result = self.process_inner(now, src_addr, dst_addr, repr, true);
+        self.check_invariants();
+        result
+    }
+
+    /// The length of the payload the last segment deferred, zero if none.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    pub(crate) fn take_deferred(&mut self) -> usize {
+        self.rx_queue.take_deferred()
+    }
+
+    /// Keep the deferred payload in its buffer, which holds exactly the payload.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    pub(crate) fn keep_deferred(&mut self, buf: crate::buffers::Buf) {
+        self.rx_queue.keep(buf);
+        self.check_invariants();
+    }
+
+    /// Copy the deferred payload instead, when its buffer can't be spared. The
+    /// receive buffer was empty when it was deferred, so it fits.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    pub(crate) fn copy_deferred(&mut self, payload: &[u8]) {
+        self.rx_queue.uncount(payload.len());
+        let copied = self.rx_buffer.enqueue_slice(payload);
+        debug_assert_eq!(copied, payload.len());
+        self.check_invariants();
+    }
+
+    /// With `keep`, an in-order payload the segment carries whole may be
+    /// deferred rather than copied, see [`process_keeping`](Self::process_keeping).
+    fn process_inner(
+        &mut self,
+        now: Instant,
+        src_addr: &IpAddr,
+        dst_addr: &IpAddr,
+        repr: &TcpRepr,
+        keep: bool,
+    ) -> ProcessResult {
         debug_assert!(self.accepts(src_addr, dst_addr, repr));
         // Ingress reprs come from `parse`, which never splits the payload.
         debug_assert!(repr.payload2.is_empty());
+
+        if self.process_predicted(now, repr, keep) {
+            return ProcessResult::None;
+        }
 
         // In FIN-WAIT-1, LAST-ACK and CLOSING, a FIN follows the transmit buffer.
         // An ACK of it is acceptable only once it was sent, like any other.
@@ -1943,7 +2031,8 @@ impl<'d> TcpSocketState<'d> {
         }
 
         if !payload.is_empty() {
-            self.process_payload(now, repr.seq_number, payload, payload_offset);
+            let whole = payload.len() == repr.payload.len();
+            self.process_payload(now, repr.seq_number, payload, payload_offset, keep && whole);
         }
 
         // The remote's FIN, once the data before it is all in.
@@ -1964,9 +2053,67 @@ impl<'d> TcpSocketState<'d> {
         ProcessResult::None
     }
 
+    /// Header prediction (RFC 9293 3.10.7.4, as in BSD and Linux): the next
+    /// in-order segment, carrying data and acknowledging nothing new, on a
+    /// connection with none of our data in flight. This takes the steps the
+    /// general path takes for it, in its order, and skips its tests. Returns
+    /// `false`, having changed nothing, for any other segment.
+    fn process_predicted(&mut self, now: Instant, repr: &TcpRepr, keep: bool) -> bool {
+        let seq = repr.seq_number;
+        let Some(ack) = repr.ack_number else { return false };
+        let window = (repr.window_len as usize) << self.send_window_shift.unwrap_or(0);
+        if self.state != State::Established
+            || !matches!(repr.control, TcpControl::None | TcpControl::Psh)
+            || !self.syn_acked
+            || ack != self.send_unack
+            || self.send_unack != self.send_max
+            || seq != self.recv_next()
+            || repr.payload.is_empty()
+            || seq + repr.payload.len() > self.recv_adv
+            || !self.assembler.is_empty()
+            || self.rx_fin_seq.is_some()
+            || window != self.send_window
+            || !(self.send_wl1 < seq || (self.send_wl1 == seq && self.send_wl2 <= ack))
+            || self.dup_acks != 0
+            || !matches!(self.timer, Timer::Idle { .. })
+            || (self.send_window == 0 && !self.tx_buffer.is_empty())
+        {
+            return false;
+        }
+
+        self.remote_last_ts = Some(now);
+        // The window is the same, from a newer segment.
+        self.send_wl1 = seq;
+        self.send_wl2 = ack;
+        self.congestion_controller.set_remote_window(window);
+        #[cfg(feature = "tcp-sack")]
+        if self.send_sack {
+            self.scoreboard.update(ack, 0, repr.received_sack);
+            self.pending_fast_retransmit = false;
+        }
+        // Not a duplicate ACK, since it carries data.
+        self.rtte.on_ack(now, ack);
+        let in_flight = self.flight_size();
+        self.congestion_controller.on_ack(now, 0, in_flight, &self.rtte);
+        #[cfg(feature = "tcp-timestamps")]
+        if let Some(timestamp) = repr.timestamp {
+            self.ts_recent = timestamp.tsval;
+        }
+        self.timer.set_for_idle(now, self.keep_alive);
+        self.process_payload(now, seq, repr.payload, 0, keep);
+        true
+    }
+
     /// Place an in-window payload, at `payload_offset` from RCV.NXT, into the
     /// receive buffer, and ask for the ACKs it calls for.
-    fn process_payload(&mut self, now: Instant, seq_number: TcpSeqNumber, payload: &[u8], payload_offset: usize) {
+    fn process_payload(
+        &mut self,
+        now: Instant,
+        seq_number: TcpSeqNumber,
+        payload: &[u8],
+        payload_offset: usize,
+        keep: bool,
+    ) {
         #[cfg(not(feature = "tcp-sack"))]
         let _ = seq_number;
         let payload_len = payload.len();
@@ -1997,17 +2144,37 @@ impl<'d> TcpSocketState<'d> {
             "rx buffer: receiving {} octets at offset {}",
             payload_len, payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-        debug_assert!(len_written == payload_len);
+        // An in-order payload on an empty buffer can stay in its packet buffer,
+        // which the stack hands over once the segment is processed.
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        let kept = keep
+            && payload_offset == 0
+            && assembler_was_empty
+            && self.rx_buffer.is_empty()
+            && self.rx_queue.can_keep(payload_len);
+        #[cfg(not(feature = "tcp-rx-zero-copy"))]
+        let kept = {
+            let _ = keep;
+            false
+        };
+        if kept {
+            #[cfg(feature = "tcp-rx-zero-copy")]
+            self.rx_queue.defer(payload_len);
+        } else {
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert!(len_written == payload_len);
+        }
 
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
             trace!(
                 "rx buffer: enqueueing {} octets (now {})",
                 contig_len,
-                self.rx_buffer.len() + contig_len
+                self.rx_used() + contig_len
             );
-            self.rx_buffer.enqueue_unallocated(contig_len);
+            if !kept {
+                self.rx_buffer.enqueue_unallocated(contig_len);
+            }
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -3508,7 +3675,7 @@ impl<'d> TcpSocket<'_, 'd> {
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
-        !self.inner().rx_buffer.is_empty()
+        self.inner().rx_used() != 0
     }
 
     fn send_impl<'b, R>(&'b mut self, f: impl FnOnce(&'b mut SocketBuffer<'d>) -> (usize, R)) -> Result<R, SendError> {
@@ -3607,6 +3774,16 @@ impl<'d> TcpSocket<'_, 'd> {
     /// - `InvalidState`: if the receive half is not open for any other reason.
     ///   The previously received data may be incomplete (truncated).
     pub fn recv<'b, R>(&'b mut self, f: impl FnOnce(&'b mut [u8]) -> (usize, R)) -> Result<R, RecvError> {
+        // Kept segments come first: lend the front one.
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        if !self.inner().rx_queue.is_empty() {
+            self.recv_error_check()?;
+            let s = self.inner_mut();
+            s.check_invariants();
+            let (size, result) = s.rx_queue.recv_with(f);
+            s.recv_read += size;
+            return Ok(result);
+        }
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
     }
 
@@ -3622,6 +3799,17 @@ impl<'d> TcpSocket<'_, 'd> {
     ///   packet).
     /// - `InvalidState`: if the receive half is not open for any other reason.
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        // Kept segments come first, then the receive buffer.
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        if !self.inner().rx_queue.is_empty() {
+            self.recv_error_check()?;
+            let s = self.inner_mut();
+            s.check_invariants();
+            let mut size = s.rx_queue.read_into(data);
+            size += s.rx_buffer.dequeue_slice(&mut data[size..]);
+            s.recv_read += size;
+            return Ok(size);
+        }
         self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
@@ -3635,7 +3823,12 @@ impl<'d> TcpSocket<'_, 'd> {
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
 
-        let buffer = self.inner_mut().rx_buffer.get_allocated(0, size);
+        let s = self.inner_mut();
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        if !s.rx_queue.is_empty() {
+            return Ok(s.rx_queue.peek(size));
+        }
+        let buffer = s.rx_buffer.get_allocated(0, size);
         if !buffer.is_empty() {
             trace!("rx buffer: peeking at {} octets", buffer.len());
         }
@@ -3647,7 +3840,12 @@ impl<'d> TcpSocket<'_, 'd> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        Ok(self.inner_mut().rx_buffer.read_allocated(0, data))
+        let s = self.inner_mut();
+        #[cfg(feature = "tcp-rx-zero-copy")]
+        let kept = s.rx_queue.peek_into(data);
+        #[cfg(not(feature = "tcp-rx-zero-copy"))]
+        let kept = 0;
+        Ok(kept + s.rx_buffer.read_allocated(0, &mut data[kept..]))
     }
 
     /// Return the amount of octets queued in the transmit buffer.
@@ -3663,7 +3861,7 @@ impl<'d> TcpSocket<'_, 'd> {
     ///
     /// Note that the Berkeley sockets interface does not have an equivalent of this API.
     pub fn recv_queue(&self) -> usize {
-        self.inner().rx_buffer.len()
+        self.inner().rx_used()
     }
 
     /// Take the pending ICMP error, if one has been reported against this
@@ -10618,6 +10816,79 @@ mod test {
         });
     }
 
+    /// Process an in-order segment at `offset` from the first octet the remote
+    /// sends, allowing its payload to be deferred. Returns the deferred length.
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    fn zero_copy_segment(s: &mut TestSocket, offset: usize, payload: &[u8]) -> usize {
+        let (src, dst) = (IpAddr::from(REMOTE_ADDR), IpAddr::from(LOCAL_ADDR));
+        let repr = TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload,
+            ..SEND_TEMPL
+        };
+        assert_eq!(s.process_keeping(Instant::ZERO, &src, &dst, &repr), ProcessResult::None);
+        s.take_deferred()
+    }
+
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    fn kept_buf(payload: &[u8]) -> crate::buffers::Buf {
+        let mut buf = crate::buffers::test_kept_buf();
+        buf.set_len(payload.len());
+        buf.copy_from_slice(payload);
+        buf
+    }
+
+    /// Kept payloads read back first, copied ones after them, and both count
+    /// against the receive buffer.
+    #[test]
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    fn test_zero_copy_rx_keeps_then_copies_in_order() {
+        let mut s = socket_established_with_buffer_sizes(64, 4096);
+        let (a, b, c) = ([1u8; 1000], [2u8; 600], [3u8; 100]);
+        // A whole in-order payload on an empty buffer waits for its buffer.
+        assert_eq!(zero_copy_segment(&mut s, 0, &a), 1000);
+        s.keep_deferred(kept_buf(&a));
+        // So does the next. Without a buffer to spare it is copied instead.
+        assert_eq!(zero_copy_segment(&mut s, 1000, &b), 600);
+        s.copy_deferred(&b);
+        // Data waits in the receive buffer now, and a short payload is copied anyway.
+        assert_eq!(zero_copy_segment(&mut s, 1600, &c), 0);
+        assert_eq!(s.view().recv_queue(), 1700);
+        assert_eq!(s.rx_free(), 4096 - 1700);
+        assert_eq!(s.recv_next(), REMOTE_SEQ + 1 + 1700);
+
+        let mut all = [0; 1700];
+        assert_eq!(s.view().peek_slice(&mut all), Ok(1700));
+        assert_eq!((&all[..1000], &all[1000..1600], &all[1600..]), (&a[..], &b[..], &c[..]));
+        assert_eq!(s.view().peek(5000), Ok(&a[..]));
+        // `recv` lends the kept buffer, then the receive buffer.
+        assert_eq!(s.view().recv(|d| (d.len(), d.len())), Ok(1000));
+        let mut rest = [0; 900];
+        assert_eq!(s.view().recv_slice(&mut rest), Ok(700));
+        assert_eq!((&rest[..600], &rest[600..700]), (&b[..], &c[..]));
+        assert!(!s.view().can_recv());
+        assert_eq!(s.rx_free(), 4096);
+    }
+
+    /// Out-of-order data goes to the receive buffer at its offset, after what
+    /// is kept, and the segment that fills the gap is copied in front of it.
+    #[test]
+    #[cfg(feature = "tcp-rx-zero-copy")]
+    fn test_zero_copy_rx_out_of_order_lands_after_kept() {
+        let mut s = socket_established_with_buffer_sizes(64, 4096);
+        let (a, b, c) = ([1u8; 1000], [2u8; 600], [3u8; 600]);
+        assert_eq!(zero_copy_segment(&mut s, 0, &a), 1000);
+        s.keep_deferred(kept_buf(&a));
+        assert_eq!(zero_copy_segment(&mut s, 1600, &c), 0);
+        assert_eq!(s.view().recv_queue(), 1000);
+        assert_eq!(zero_copy_segment(&mut s, 1000, &b), 0);
+        assert_eq!(s.view().recv_queue(), 2200);
+        let mut all = [0; 2200];
+        assert_eq!(s.view().recv_slice(&mut all), Ok(2200));
+        assert_eq!((&all[..1000], &all[1000..1600], &all[1600..]), (&a[..], &b[..], &c[..]));
+    }
+
     #[test]
     fn test_receiver_sws_avoidance() {
         // RFC 9293 3.8.6.2.2: the right edge only moves once the free buffer can
@@ -14827,6 +15098,64 @@ mod stack_test {
             assert!(tcp.fin());
             assert_eq!(tcp.seq_number(), LOCAL_SEQ + 1 + 5);
         });
+    }
+
+    /// Segments arrive through the stack, wait in their packet buffers, and read
+    /// back whole. The ACK counts them against the window.
+    #[test]
+    #[cfg(all(feature = "tcp-rx-zero-copy", feature = "tcp-listener"))]
+    fn test_stack_zero_copy_rx() {
+        let (mut stack, driver) = stack();
+        let lh = stack.add_tcp_listener().unwrap();
+        stack.tcp_listener(lh).listen(LOCAL_PORT).unwrap();
+        driver.rx.borrow_mut().push_back(tcp_packet(&TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ..SEND_TEMPL
+        }));
+        stack.poll(Instant::from_millis(0));
+        let token = stack.tcp_listener(lh).accept().unwrap();
+        let h = stack
+            .add_tcp_socket_with_bufs(vec![0; 4096].leak(), vec![0; 64].leak())
+            .unwrap();
+        stack.tcp_socket(h).accept(token).unwrap();
+        stack.tcp_socket(h).set_ack_delay(None);
+        stack.poll(Instant::from_millis(0));
+        driver.tx.borrow_mut().clear();
+        driver.rx.borrow_mut().push_back(tcp_packet(&TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        }));
+        stack.poll(Instant::from_millis(1));
+
+        let payloads: Vec<Vec<u8>> = (0..3).map(|i| (0..1000).map(|j| (i * 7 + j) as u8).collect()).collect();
+        for (i, payload) in payloads.iter().enumerate() {
+            driver.rx.borrow_mut().push_back(tcp_packet(&TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + i * 1000,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload,
+                ..SEND_TEMPL
+            }));
+        }
+        stack.poll(Instant::from_millis(2));
+        let mut frame = driver.tx.borrow_mut().pop().unwrap();
+        parse_tx(&mut frame, |tcp| {
+            assert_eq!(tcp.ack_number(), REMOTE_SEQ + 1 + 3000);
+            assert_eq!(tcp.window_len(), 4096 - 3000);
+        });
+        assert_eq!(stack.tcp_socket(h).recv_queue(), 3000);
+
+        let mut data = vec![0; 3000];
+        let mut read = 0;
+        while read < 3000 {
+            read += stack
+                .tcp_socket(h)
+                .recv_slice(&mut data[read..(read + 700).min(3000)])
+                .unwrap();
+        }
+        assert_eq!(data, payloads.concat());
+        assert!(!stack.tcp_socket(h).can_recv());
     }
 
     #[cfg(all(feature = "tcp-segmentation-offload", feature = "tcp-listener"))]

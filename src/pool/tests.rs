@@ -63,8 +63,10 @@ fn check_limit(a: &'static dyn Pool, b: &'static dyn Pool, count: usize) {
     let mut held = Vec::new();
     while let Some(buf) = a.alloc() {
         held.push(buf);
+        assert!(a.has_free(count - held.len()) && !a.has_free(count - held.len() + 1));
     }
     assert_eq!(held.len(), count);
+    assert!(a.has_free(0) && !a.has_free(1));
     let mut held_b = Vec::new();
     while let Some(buf) = b.alloc() {
         held_b.push(buf);
@@ -74,8 +76,11 @@ fn check_limit(a: &'static dyn Pool, b: &'static dyn Pool, count: usize) {
     drop(held_b.pop());
     assert!(a.alloc().is_none());
     drop(held.pop());
+    assert!(a.has_free(1) && !a.has_free(2));
     held.push(a.alloc().unwrap());
     assert!(a.alloc().is_none());
+    held.clear();
+    assert!(a.has_free(count));
 }
 
 #[test]
@@ -85,24 +90,28 @@ fn static_limit() {
     check_limit(&A, &B, 4);
 }
 
-/// `StaticPool` looks for a free slot from the last one freed on, and wraps
-/// around to find the ones before it.
+/// `StaticPool` hands out the lowest free slot, whatever order the slots were
+/// freed in, so the slots in use stay few.
 #[test]
-fn static_claim_wraps() {
+fn static_claims_lowest_free() {
     static POOL: StaticPool<1514, 4> = StaticPool::new();
     let mut held: Vec<DriverBuf> = core::iter::from_fn(|| POOL.alloc()).collect();
     assert_eq!(held.len(), 4);
-    let mut ptrs: Vec<*const u8> = held.iter_mut().map(|b| b.storage_mut().as_ptr()).collect();
+    let ptrs: Vec<*const u8> = held.iter_mut().map(|b| b.storage_mut().as_ptr()).collect();
+    let ptr = |buf: &mut DriverBuf| buf.storage_mut().as_ptr();
 
-    // Free the first slot, then the last: the search starts at the last one.
-    drop(held.remove(0));
+    // Free the last slot, then the first: the first comes back first.
     drop(held.pop());
-    let mut last = POOL.alloc().unwrap();
-    assert_eq!(last.storage_mut().as_ptr(), ptrs.pop().unwrap());
-    // The first slot is only found by wrapping around.
+    drop(held.remove(0));
     let mut first = POOL.alloc().unwrap();
-    assert_eq!(first.storage_mut().as_ptr(), ptrs.remove(0));
+    assert_eq!(ptr(&mut first), ptrs[0]);
+    let mut last = POOL.alloc().unwrap();
+    assert_eq!(ptr(&mut last), ptrs[3]);
     assert!(POOL.alloc().is_none());
+
+    // Once the last slot is taken, the scan starts over from the first.
+    drop(held.remove(0));
+    assert_eq!(ptr(&mut POOL.alloc().unwrap()), ptrs[1]);
 }
 
 #[cfg(feature = "alloc")]

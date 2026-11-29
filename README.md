@@ -73,7 +73,7 @@ Under concurrent Linux TAP workloads, Xarxa had the highest UDP transmit median 
 ![Single-workload Linux TAP receiver goodput](benchmarks/results/throughput-isolated.svg)
 ![STM32F429 firmware flash and static RAM](benchmarks/results/footprint.svg)
 
-The original authors also measured throughput on an STM32F429 board. In that published run, Xarxa led six workloads and tied lwIP on both paced UDP receive workloads. The figures above use the current tree. [Published board throughput chart](https://raw.githubusercontent.com/embassy-rs/xarxa-bench/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-throughput.svg) · [Published board data](https://github.com/embassy-rs/xarxa-bench/blob/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-results.json) · [Upstream benchmark source](https://github.com/embassy-rs/xarxa-bench/tree/97d172909a8e29d6b5c267c4e31ecff28dc43d16)
+The original authors also measured throughput on an STM32F429 board. In that published run, Xarxa led six workloads and tied lwIP on both paced UDP receive workloads. The figures above were measured at commit `31e1e4d`. The later pool, checksum, routing and TCP receive changes are measured [in process](benchmarks/inproc/README.md) so far. [Published board throughput chart](https://raw.githubusercontent.com/embassy-rs/xarxa-bench/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-throughput.svg) · [Published board data](https://github.com/embassy-rs/xarxa-bench/blob/97d172909a8e29d6b5c267c4e31ecff28dc43d16/bench-results.json) · [Upstream benchmark source](https://github.com/embassy-rs/xarxa-bench/tree/97d172909a8e29d6b5c267c4e31ecff28dc43d16)
 
 ## Features
 
@@ -135,6 +135,8 @@ The original authors also measured throughput on an STM32F429 board. In that pub
   - TCP Timestamps (feature `tcp-timestamps`)
   - TCP segmentation offload (feature `tcp-segmentation-offload`) for drivers with a per-family segmentation limit. Linux TUN/TAP supports TCPv4 and TCPv6 GSO with a virtio header.
   - TCP SACK with a bounded sender scoreboard and selective fast retransmission (feature `tcp-sack`)
+  - Header prediction: an in-order data segment on a connection with nothing else in progress skips the general segment processing.
+  - **zero-copy** RX (feature `tcp-rx-zero-copy`): an in-order segment of 512 octets or more that arrives while nothing is waiting in the receive buffer stays in its packet buffer until the application reads it, up to `tcp-rx-buf-count-N` segments per socket (8 by default). Everything else is copied into the receive buffer. TX copies once, into the send buffer that keeps the data for retransmission; with `tx-scatter-gather` frames are sent from that buffer without another copy.
 - DNS client (feature `dns`)
   - Multiple servers, retransmission with backoff.
   - Multicast DNS for `.local` names (feature `mdns`)

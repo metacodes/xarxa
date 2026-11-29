@@ -46,7 +46,10 @@ where
 {
     /// `used[i]` is set while slot `i` is owned by a `DriverBuf`.
     used: [AtomicBool; COUNT],
-    /// Start the next scan at the most recently claimed or freed slot.
+    /// The lowest slot that may be free: scans start there. Handing out the
+    /// lowest free slot keeps the slots in use few, and their storage cached.
+    /// Only a hint: a race can leave it past a free slot, which a scan then
+    /// finds by wrapping around.
     next: AtomicUsize,
     slots: [UnsafeCell<Slot<SIZE, ALIGN>>; COUNT],
 }
@@ -95,12 +98,14 @@ where
     fn claim(&self) -> Option<usize> {
         // Acquire pairs with the Release in `free`: the previous owner's writes to
         // the slot are done before ours start.
-        self.scan(|used| {
+        let index = self.scan(|used| {
             !used.load(Ordering::Relaxed)
                 && used
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
-        })
+        })?;
+        self.next.store(Self::after(index), Ordering::Relaxed);
+        Some(index)
     }
 
     /// Claim a free slot: the first clear flag from `next` on.
@@ -115,8 +120,14 @@ where
             // Acquire pairs with the Release in `free`, as in the atomic version.
             let index = self.scan(|used| !used.load(Ordering::Acquire))?;
             self.used[index].store(true, Ordering::Relaxed);
+            self.next.store(Self::after(index), Ordering::Relaxed);
             Some(index)
         })
+    }
+
+    /// Where the scan starts after `index` is claimed.
+    fn after(index: usize) -> usize {
+        if index + 1 == COUNT { 0 } else { index + 1 }
     }
 
     /// The first slot from `next` on, wrapping around, whose flag `f` accepts.
@@ -158,7 +169,10 @@ where
         // Release pairs with the Acquire in `claim`: our writes to the slot are
         // done before the next owner's start.
         pool.used[index].store(false, Ordering::Release);
-        pool.next.store(index, Ordering::Relaxed);
+        // A plain load and store: losing a racing update only costs locality.
+        if index < pool.next.load(Ordering::Relaxed) {
+            pool.next.store(index, Ordering::Relaxed);
+        }
     }
 }
 
@@ -178,8 +192,6 @@ where
     #[inline(never)] // helps code size: it has many callers
     fn alloc(&'static self) -> Option<DriverBuf> {
         let index = self.claim()?;
-        // Consecutive allocations can skip the occupied prefix of a burst.
-        self.next.store(index, Ordering::Relaxed);
         let slot = self.slots[index].get();
         // SAFETY: the slot is ours (its flag is set), and nothing else points into
         // it. Its storage is initialized, since the pool starts out zeroed.
@@ -210,7 +222,8 @@ where
         }
         let mut found = 0;
         // Relaxed: only the stack that owns the pool claims slots, and the frees
-        // racing with the scan only make the answer more true.
+        // racing with the scan only make the answer more true. The free slots
+        // are mostly the lowest ones, where the scan starts.
         self.scan(|used| {
             if !used.load(Ordering::Relaxed) {
                 found += 1;
